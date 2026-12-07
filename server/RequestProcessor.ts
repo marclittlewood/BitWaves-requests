@@ -1,9 +1,11 @@
 import { RequestAgent } from './RequestAgent';
 import { Requests } from './Requests';
-import { findNewManualQueueMatches } from './ManualQueueDetection';
+import { diagnoseManualQueueMatches } from './ManualQueueDetection';
 
 export class RequestProcessor {
   private isRunning = false;
+  private lastDiagnosis = new Map<string, {reason: string; at: number}>();
+  private disabledLogged = false;
 
   constructor(private requests: Requests, private requestAgent: RequestAgent) {
     const g: any = global as any;
@@ -22,10 +24,28 @@ export class RequestProcessor {
    * submission. The 5-minute automatic processor remains a separate path.
    */
   private async linkNewManualQueueItems(forceFresh: boolean): Promise<void> {
-    if (process.env.AUTO_LINK_MANUAL_REQUESTS === 'false') return;
+    if (process.env.AUTO_LINK_MANUAL_REQUESTS === 'false') {
+      if (!this.disabledLogged) {
+        console.warn('[manual-queue-detection] disabled by AUTO_LINK_MANUAL_REQUESTS=false');
+        this.disabledLogged = true;
+      }
+      return;
+    }
     const all = await this.requests.getRequests('all', Number.MAX_SAFE_INTEGER);
-    if (!all.some(r => (r.status === 'pending' || r.status === 'held') &&
-        Array.isArray(r.manualQueueBaselineItemGuids))) return;
+    const active = all.filter(r => r.status === 'pending' || r.status === 'held');
+    if (!active.length) return;
+    if (!active.some(r => Array.isArray(r.manualQueueBaselineItemGuids))) {
+      const now = Date.now();
+      for (const req of active) {
+        if (now - new Date(req.requestedAt).getTime() > 10 * 60_000) continue;
+        const prior = this.lastDiagnosis.get(req.id);
+        if (!prior || now - prior.at > 300_000) {
+          console.info('[manual-queue-detection]', req.id.slice(0,8), 'missing-baseline');
+          this.lastDiagnosis.set(req.id, {reason:'missing-baseline', at:now});
+        }
+      }
+      return;
+    }
     let snapshot;
     try {
       snapshot = (await this.requestAgent.getManualScheduleSnapshot(forceFresh)).items;
@@ -33,8 +53,23 @@ export class RequestProcessor {
       console.warn('Manual queue check unavailable; no request automatically linked:', error);
       return;
     }
-    const matches = findNewManualQueueMatches(all, snapshot);
-    for (const match of matches) {
+    const diagnoses = diagnoseManualQueueMatches(all, snapshot);
+    // Limit diagnostics to recent requests and emit only on change / every
+    // five minutes. No listener names, IP addresses or credentials are logged.
+    const now = Date.now();
+    for (const d of diagnoses) {
+      const req = all.find(r => r.id === d.requestId);
+      if (!req || now - new Date(req.requestedAt).getTime() > 10 * 60_000) continue;
+      const prior = this.lastDiagnosis.get(d.requestId);
+      if (!prior || prior.reason !== d.reason || now - prior.at > 300_000) {
+        console.info('[manual-queue-detection]', d.requestId.slice(0, 8), d.reason);
+        this.lastDiagnosis.set(d.requestId, {reason:d.reason, at:now});
+      }
+    }
+    if (this.lastDiagnosis.size > 500) this.lastDiagnosis.clear();
+    for (const decision of diagnoses) {
+      if (!decision.match) continue;
+      const match = decision.match;
       const success = await this.requests.autoLinkManuallyQueuedRequest(
         match.requestId, match.itemGuid, match.scheduledStartTime
       );

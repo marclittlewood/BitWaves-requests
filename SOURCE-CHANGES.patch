@@ -1,297 +1,277 @@
---- a/server/RequestAgent.ts
-+++ b/server/RequestAgent.ts
-@@ -1,9 +1,10 @@
- import { PlayItLiveApiClient, PlayoutLogItem } from "./PlayItLiveApiClient";
- import { Tracks } from "./Tracks";
-+import { makeConsecutivePlayoutHours } from "./PlayItHourWindow";
- 
- export class RequestAgent {
-     private lastSweeperTrackGuid?: string;
--    private liveSnapshot?: { fetchedAt: number; value: Promise<PlayoutLogItem[]> };
-+    private manualSnapshot?: { fetchedAt: number; value: Promise<ManualScheduleSnapshot> };
-     private readonly sweeperPlaceholderTrackName: string;
- 
-     constructor(
-@@ -126,36 +127,54 @@
-         return requestPairs;
-     }
- 
--    /**
--     * Read-only, shared, short-lived snapshot of current and next playout hours.
--     * Avoid a remote API round-trip for every listener refreshing the queue.
--     * Failed requests are never cached beyond the current attempt.
-+    /** Public ETA uses the same four-hour read-only schedule as the manual
-+     * detector. One shared cache avoids double-fetching PlayIt. The existing
-+     * automatic REQUEST SLOT selection still scans only its original two hours.
-      */
-     async getLiveScheduleSnapshot(forceFresh = false): Promise<PlayoutLogItem[]> {
--        const cached = this.liveSnapshot;
-+        return (await this.getManualScheduleSnapshot(forceFresh)).items;
-+    }
-+
-+    /**
-+     * Manual detection must read the SAME four-hour scope at initial request
-+     * submission and on every subsequent scan. Otherwise a pre-existing song
-+     * beyond the old two-hour window might be mistaken for a newly added one.
-+     *
-+     * Four PlayIt clock hours span the current partial hour plus three full
-+     * hours, including local midnight. They are NOT UTC :00 hours; PlayIt's
-+     * hourStartTime is authoritative (often xx:30 UTC in Adelaide summer).
-+     */
-+    async getManualScheduleSnapshot(forceFresh = false): Promise<ManualScheduleSnapshot> {
-+        const cached = this.manualSnapshot;
-         if (!forceFresh && cached && Date.now() - cached.fetchedAt < 20_000) return cached.value;
- 
--        const run = (async (): Promise<PlayoutLogItem[]> => {
--            const controller = new AbortController();
--            const timeout = setTimeout(() => controller.abort(), 6000);
--            try {
--            const current = await this.playItLiveApiClient.getCurrentPlayoutLogItem(controller.signal);
--            const start = new Date(current.hourStartTime);
--            if (Number.isNaN(start.getTime())) throw new Error('Invalid current PlayIt hour start');
--            const next = new Date(start.getTime() + 60 * 60 * 1000);
--            const [thisHour, nextHour] = await Promise.all([
--                this.playItLiveApiClient.getPlayoutLogItems(start, controller.signal),
--                this.playItLiveApiClient.getPlayoutLogItems(next, controller.signal),
--            ]);
--            return [...thisHour, ...nextHour];
--            } finally { clearTimeout(timeout); }
--        })();
--        this.liveSnapshot = { fetchedAt: Date.now(), value: run };
-+        const run = this.readPlayoutWindow(4);
-+        this.manualSnapshot = { fetchedAt: Date.now(), value: run };
-         try { return await run; }
-         catch (error) {
--            if (this.liveSnapshot?.value === run) this.liveSnapshot = undefined;
-+            if (this.manualSnapshot?.value === run) this.manualSnapshot = undefined;
-             throw error;
-         }
-+    }
-+
-+    private async readPlayoutWindow(count: number): Promise<ManualScheduleSnapshot> {
-+        const controller = new AbortController();
-+        // Shared read-only API; bounded across multiple hourly calls.
-+        const timeout = setTimeout(() => controller.abort(), 8_000);
-+        try {
-+            const current = await this.playItLiveApiClient.getCurrentPlayoutLogItem(controller.signal);
-+            const first = new Date(current.hourStartTime);
-+            if (!Number.isFinite(first.getTime())) throw new Error('Invalid current PlayIt hour start');
-+            const hours = makeConsecutivePlayoutHours(first, count);
-+            const groups = await Promise.all(hours.map(hour =>
-+                this.playItLiveApiClient.getPlayoutLogItems(hour, controller.signal)));
-+            return {
-+                items: groups.flat(),
-+                // Exclusive boundary. Keep this with each request's baseline:
-+                // detection may only claim items inside the original coverage.
-+                windowEnd: new Date(first.getTime() + count * 60 * 60 * 1000),
-+            };
-+        } finally { clearTimeout(timeout); }
-     }
- 
-     /** Resolve assigned PlayIt item GUIDs from the same live, read-only queue. */
-@@ -338,3 +357,9 @@
-     willSkip: boolean;
-     isSoftDeleted: boolean;
- }
-+
-+/** Internal read-only manual queue snapshot with provable hour coverage. */
-+export interface ManualScheduleSnapshot {
-+    items: PlayoutLogItem[];
-+    windowEnd: Date;
-+}
---- a/server/PlayItHourWindow.ts
-+++ b/server/PlayItHourWindow.ts
-@@ -0,0 +1,12 @@
-+/**
-+ * PlayIt hours are station-clock hours, and need not start at UTC hh:00.
-+ * For example, 20:00 Adelaide summer is 09:30 UTC. Preserve the minutes.
-+ */
-+export function makeConsecutivePlayoutHours(first: Date, count: number): Date[] {
-+  if (!(first instanceof Date) || !Number.isFinite(first.getTime()) ||
-+      !Number.isInteger(count) || count < 1 || count > 8) {
-+    throw new Error('Invalid PlayIt hour window');
-+  }
-+  return Array.from({length: count}, (_, i) =>
-+    new Date(first.getTime() + i * 60 * 60 * 1000));
-+}
---- a/server/server.ts
-+++ b/server/server.ts
-@@ -163,12 +163,13 @@
-   // Snapshot the EXISTING queue before accepting the listener request.
-   // If PlayIt is offline, the request still works normally but cannot be
-   // automatically linked to a manually inserted song without staff review.
--  let manualBaseline: {capturedAt: Date; itemGuids: string[]} | undefined;
-+  let manualBaseline: {capturedAt: Date; itemGuids: string[]; windowEnd: Date} | undefined;
-   try {
--   const snapshot = await requestAgent.getLiveScheduleSnapshot(true);
-+   const snapshot = await requestAgent.getManualScheduleSnapshot(true);
-    manualBaseline = {
-     capturedAt: new Date(),
--    itemGuids: captureManualQueueBaseline(snapshot, trackGuid),
-+    windowEnd: snapshot.windowEnd,
-+    itemGuids: captureManualQueueBaseline(snapshot.items, trackGuid),
-    };
-   } catch (error) {
-    console.warn('Manual queue baseline unavailable for new request; normal request processing retained.');
---- a/shared/RequestDto.ts
-+++ b/shared/RequestDto.ts
-@@ -27,6 +27,8 @@
-   manualQueueBaselineItemGuids?: string[];
-   /** Present only if the baseline was successfully captured from PlayIt. */
-   manualQueueBaselineCapturedAt?: Date;
-+  /** Exclusive end of fully captured PlayIt hours; mandatory for automatic manual matching. */
-+  manualQueueBaselineWindowEnd?: Date;
-   /** Staff-only diagnostic of how the request was associated with PlayIt. */
-   assignmentSource?: 'auto-request-slot' | 'announcer-manual-detected' | 'announcer-manual-linked';
- }
---- a/server/Requests.ts
-+++ b/server/Requests.ts
-@@ -30,6 +30,7 @@
-         holdExpiresAt: r.holdExpiresAt ? new Date(r.holdExpiresAt) : undefined,
-         expectedPlayTime: r.expectedPlayTime ? new Date(r.expectedPlayTime) : undefined,
-         manualQueueBaselineCapturedAt: r.manualQueueBaselineCapturedAt ? new Date(r.manualQueueBaselineCapturedAt) : undefined,
-+        manualQueueBaselineWindowEnd: r.manualQueueBaselineWindowEnd ? new Date(r.manualQueueBaselineWindowEnd) : undefined,
-       }));
-       console.log(`Loaded ${this.requests.length} saved requests from ${this.filePath}`);
-     } catch (err: any) {
-@@ -53,6 +54,7 @@
-         holdExpiresAt: r.holdExpiresAt ? new Date(r.holdExpiresAt).toISOString() : undefined,
-         expectedPlayTime: r.expectedPlayTime ? new Date(r.expectedPlayTime).toISOString() : undefined,
-         manualQueueBaselineCapturedAt: r.manualQueueBaselineCapturedAt ? new Date(r.manualQueueBaselineCapturedAt).toISOString() : undefined,
-+        manualQueueBaselineWindowEnd: r.manualQueueBaselineWindowEnd ? new Date(r.manualQueueBaselineWindowEnd).toISOString() : undefined,
-       }));
-       await fs.promises.writeFile(this.filePath, JSON.stringify(serialisable, null, 2), 'utf8');
-     } catch (err) {
-@@ -62,7 +64,7 @@
- 
-   async addRequest(
-     trackGuid: string, requestedBy: string, message?: string, ipAddress?: string,
--    trackArtistTitle?: string, baseline?: { capturedAt: Date; itemGuids: string[] }
-+    trackArtistTitle?: string, baseline?: { capturedAt: Date; itemGuids: string[]; windowEnd: Date }
-   ) {
-     const now = new Date();
-     const req: RequestDto = {
-@@ -74,8 +76,11 @@
-       ipAddress,
-       requestedAt: now,
-       status: 'pending',
--      ...(baseline && Number.isFinite(baseline.capturedAt.getTime()) ? {
-+      ...(baseline && Number.isFinite(baseline.capturedAt.getTime()) &&
-+           baseline.windowEnd instanceof Date && Number.isFinite(baseline.windowEnd.getTime()) &&
-+           baseline.windowEnd.getTime() > baseline.capturedAt.getTime() ? {
-         manualQueueBaselineCapturedAt: baseline.capturedAt,
-+        manualQueueBaselineWindowEnd: baseline.windowEnd,
-         manualQueueBaselineItemGuids: baseline.itemGuids,
-       } : {}),
-       autoProcessAt: new Date(now.getTime() + AUTO_PROCESS_DELAY_MS)
 --- a/server/ManualQueueDetection.ts
 +++ b/server/ManualQueueDetection.ts
-@@ -58,12 +58,16 @@
-     // must NOT be auto-processed retroactively.
+@@ -32,64 +32,108 @@
+     .map(item => id(item.guid))));
+ }
+ 
+-export function findNewManualQueueMatches(
+-  requests: RequestDto[],
+-  snapshot: PlayoutLogItem[],
+-  nowMs = Date.now(),
+-): ManualQueueMatch[] {
+-  // Pending, processing and held are all competitors, even where a baseline
+-  // could not be recorded. Never assign one item to two listener requests.
++export type ManualQueueReason =
++  | 'eligible'
++  | 'missing-track-id'
++  | 'duplicate-active-requests'
++  | 'missing-baseline'
++  | 'invalid-baseline'
++  | 'baseline-out-of-range'
++  | 'request-too-old'
++  | 'no-matching-upcoming-track'
++  | 'multiple-upcoming-copies'
++  | 'already-present-when-requested'
++  | 'already-assigned-to-another-request'
++  | 'scheduled-by-clock'
++  | 'missing-playit-provenance';
++
++export interface ManualQueueDiagnostic {
++  requestId: string;
++  reason: ManualQueueReason;
++  /** Included only when the match is safe enough to process. */
++  match?: ManualQueueMatch;
++}
++
++/**
++ * Diagnoses why manual queue detection accepts or rejects each active request.
++ * The core auto-processor and the diagnostic logs use the SAME decisions.
++ * A null `sourceClockGuid` is an explicit PlayIt 'no clock' value and is
++ * equivalent to an empty string. An ABSENT property remains untrusted.
++ */
++export function diagnoseManualQueueMatches(
++  requests: RequestDto[], snapshot: PlayoutLogItem[], nowMs = Date.now(),
++): ManualQueueDiagnostic[] {
+   const active = requests.filter(r => ['pending','held','processing'].includes(r.status));
+   const countByTrack = new Map<string, number>();
+-  for (const r of active) {
+-    const key = id(r.trackGuid);
++  for (const req of active) {
++    const key = id(req.trackGuid);
+     if (key) countByTrack.set(key, (countByTrack.get(key) || 0) + 1);
+   }
+   const owned = new Set(requests
+     .filter(r => r.status === 'processed')
+     .map(r => id(r.assignedPlayoutItemGuid)).filter(Boolean));
+-  const candidates: ManualQueueMatch[] = [];
++  const decisions: ManualQueueDiagnostic[] = [];
+ 
+   for (const req of active) {
+     if (req.status !== 'pending' && req.status !== 'held') continue;
++    const reject = (reason: ManualQueueReason) => { decisions.push({requestId:req.id,reason}); };
+     const key = id(req.trackGuid);
+-    if (!key || countByTrack.get(key) !== 1) continue;
+-    // Existing requests created before deployment (or during an API outage)
+-    // must NOT be auto-processed retroactively.
++    if (!key) { reject('missing-track-id'); continue; }
++    if (countByTrack.get(key) !== 1) { reject('duplicate-active-requests'); continue; }
      if (!Array.isArray(req.manualQueueBaselineItemGuids) ||
          !(req.manualQueueBaselineCapturedAt instanceof Date) ||
--        !Number.isFinite(req.manualQueueBaselineCapturedAt.getTime())) continue;
-+        !Number.isFinite(req.manualQueueBaselineCapturedAt.getTime()) ||
-+        !(req.manualQueueBaselineWindowEnd instanceof Date) ||
-+        !Number.isFinite(req.manualQueueBaselineWindowEnd.getTime())) continue;
+-        !Number.isFinite(req.manualQueueBaselineCapturedAt.getTime()) ||
+-        !(req.manualQueueBaselineWindowEnd instanceof Date) ||
+-        !Number.isFinite(req.manualQueueBaselineWindowEnd.getTime())) continue;
++        !(req.manualQueueBaselineWindowEnd instanceof Date)) {
++      reject('missing-baseline'); continue;
++    }
      const requested = new Date(req.requestedAt).getTime();
      const captured = req.manualQueueBaselineCapturedAt.getTime();
-+    const coveredThrough = req.manualQueueBaselineWindowEnd.getTime();
-     if (!Number.isFinite(requested) || requested > nowMs ||
-         requested < nowMs - MAX_REQUEST_AGE_MS ||
--        captured > nowMs || Math.abs(captured - requested) > 30_000) continue;
-+        captured > nowMs || Math.abs(captured - requested) > 30_000 ||
-+        coveredThrough < captured + 3 * 60 * 60 * 1000) continue;
- 
+     const coveredThrough = req.manualQueueBaselineWindowEnd.getTime();
+-    if (!Number.isFinite(requested) || requested > nowMs ||
+-        requested < nowMs - MAX_REQUEST_AGE_MS ||
+-        captured > nowMs || Math.abs(captured - requested) > 30_000 ||
+-        coveredThrough < captured + 3 * 60 * 60 * 1000) continue;
+-
++    if (![requested,captured,coveredThrough].every(Number.isFinite) ||
++        requested > nowMs || captured > nowMs || Math.abs(captured-requested) > 30_000) {
++      reject('invalid-baseline'); continue;
++    }
++    if (requested < nowMs - MAX_REQUEST_AGE_MS) {
++      reject('request-too-old'); continue;
++    }
++    if (coveredThrough < captured + 3 * 60 * 60 * 1000) {
++      reject('baseline-out-of-range'); continue;
++    }
      const before = new Set(req.manualQueueBaselineItemGuids.map(id));
-     // Exclude ambiguity: if two valid future copies of this exact recording
-@@ -72,7 +76,11 @@
+-    // Exclude ambiguity: if two valid future copies of this exact recording
+-    // exist (including normal clock tracks), do not guess which was added.
+-    const allUpcoming = snapshot.filter(item => {
++    const upcoming = snapshot.filter(item => {
        if (!item || item.type !== 'track' || id(item.trackGuid) !== key || !id(item.guid) ||
            item.hasPlayed || item.isInPast || item.willSkip || item.isSoftDeleted || item.isInvalid) return false;
        const starts = time(item.startTime);
--      return Number.isFinite(starts) && starts > nowMs + 5_000 && starts < nowMs + MAX_UPCOMING_MS;
-+      return Number.isFinite(starts) && starts > nowMs + 5_000 &&
-+             starts < nowMs + MAX_UPCOMING_MS &&
-+             starts < requested + MAX_UPCOMING_MS &&
-+             // Never claim a track outside what was originally scanned.
-+             starts < coveredThrough;
+       return Number.isFinite(starts) && starts > nowMs + 5_000 &&
+              starts < nowMs + MAX_UPCOMING_MS &&
+              starts < requested + MAX_UPCOMING_MS &&
+-             // Never claim a track outside what was originally scanned.
+              starts < coveredThrough;
      });
-     if (allUpcoming.length !== 1) continue;
-     const item = allUpcoming[0];
+-    if (allUpcoming.length !== 1) continue;
+-    const item = allUpcoming[0];
++    if (!upcoming.length) { reject('no-matching-upcoming-track'); continue; }
++    if (upcoming.length !== 1) { reject('multiple-upcoming-copies'); continue; }
++    const item = upcoming[0];
+     const itemGuid = id(item.guid);
+-    if (before.has(itemGuid) || owned.has(itemGuid)) continue;
+-    // An existing clock-generated recording is NOT evidence of an announcer
+-    // adding a request. Fail closed if sourceClockGuid is missing altogether.
+-    if (typeof item.sourceClockGuid !== 'string' || item.sourceClockGuid.trim() !== '') continue;
+-    candidates.push({requestId:req.id,itemGuid:item.guid,scheduledStartTime:new Date(time(item.startTime))});
++    if (before.has(itemGuid)) { reject('already-present-when-requested'); continue; }
++    if (owned.has(itemGuid)) { reject('already-assigned-to-another-request'); continue; }
++    // A string clock GUID is strong evidence of ordinary scheduled rotation.
++    // PlayIt can serialise 'no source clock' as either an empty string OR null.
++    // An altogether missing field is unsafe: don't guess or change the request.
++    if (typeof item.sourceClockGuid === 'string') {
++      if (item.sourceClockGuid.trim() !== '') { reject('scheduled-by-clock'); continue; }
++    } else if (item.sourceClockGuid !== null) {
++      reject('missing-playit-provenance'); continue;
++    }
++    decisions.push({
++      requestId:req.id, reason:'eligible',
++      match: {requestId:req.id, itemGuid:item.guid,
++              scheduledStartTime:new Date(time(item.startTime))},
++    });
+   }
+-  return candidates;
++  return decisions;
+ }
++
++export function findNewManualQueueMatches(
++  requests: RequestDto[], snapshot: PlayoutLogItem[], nowMs = Date.now(),
++): ManualQueueMatch[] {
++  return diagnoseManualQueueMatches(requests,snapshot,nowMs)
++    .flatMap(decision => decision.match ? [decision.match] : []);
++}
 --- a/server/RequestProcessor.ts
 +++ b/server/RequestProcessor.ts
-@@ -28,7 +28,7 @@
-         Array.isArray(r.manualQueueBaselineItemGuids))) return;
+@@ -1,9 +1,11 @@
+ import { RequestAgent } from './RequestAgent';
+ import { Requests } from './Requests';
+-import { findNewManualQueueMatches } from './ManualQueueDetection';
++import { diagnoseManualQueueMatches } from './ManualQueueDetection';
+ 
+ export class RequestProcessor {
+   private isRunning = false;
++  private lastDiagnosis = new Map<string, {reason: string; at: number}>();
++  private disabledLogged = false;
+ 
+   constructor(private requests: Requests, private requestAgent: RequestAgent) {
+     const g: any = global as any;
+@@ -22,10 +24,28 @@
+    * submission. The 5-minute automatic processor remains a separate path.
+    */
+   private async linkNewManualQueueItems(forceFresh: boolean): Promise<void> {
+-    if (process.env.AUTO_LINK_MANUAL_REQUESTS === 'false') return;
++    if (process.env.AUTO_LINK_MANUAL_REQUESTS === 'false') {
++      if (!this.disabledLogged) {
++        console.warn('[manual-queue-detection] disabled by AUTO_LINK_MANUAL_REQUESTS=false');
++        this.disabledLogged = true;
++      }
++      return;
++    }
+     const all = await this.requests.getRequests('all', Number.MAX_SAFE_INTEGER);
+-    if (!all.some(r => (r.status === 'pending' || r.status === 'held') &&
+-        Array.isArray(r.manualQueueBaselineItemGuids))) return;
++    const active = all.filter(r => r.status === 'pending' || r.status === 'held');
++    if (!active.length) return;
++    if (!active.some(r => Array.isArray(r.manualQueueBaselineItemGuids))) {
++      const now = Date.now();
++      for (const req of active) {
++        if (now - new Date(req.requestedAt).getTime() > 10 * 60_000) continue;
++        const prior = this.lastDiagnosis.get(req.id);
++        if (!prior || now - prior.at > 300_000) {
++          console.info('[manual-queue-detection]', req.id.slice(0,8), 'missing-baseline');
++          this.lastDiagnosis.set(req.id, {reason:'missing-baseline', at:now});
++        }
++      }
++      return;
++    }
      let snapshot;
      try {
--      snapshot = await this.requestAgent.getLiveScheduleSnapshot(forceFresh);
-+      snapshot = (await this.requestAgent.getManualScheduleSnapshot(forceFresh)).items;
-     } catch (error) {
+       snapshot = (await this.requestAgent.getManualScheduleSnapshot(forceFresh)).items;
+@@ -33,8 +53,23 @@
        console.warn('Manual queue check unavailable; no request automatically linked:', error);
        return;
+     }
+-    const matches = findNewManualQueueMatches(all, snapshot);
+-    for (const match of matches) {
++    const diagnoses = diagnoseManualQueueMatches(all, snapshot);
++    // Limit diagnostics to recent requests and emit only on change / every
++    // five minutes. No listener names, IP addresses or credentials are logged.
++    const now = Date.now();
++    for (const d of diagnoses) {
++      const req = all.find(r => r.id === d.requestId);
++      if (!req || now - new Date(req.requestedAt).getTime() > 10 * 60_000) continue;
++      const prior = this.lastDiagnosis.get(d.requestId);
++      if (!prior || prior.reason !== d.reason || now - prior.at > 300_000) {
++        console.info('[manual-queue-detection]', d.requestId.slice(0, 8), d.reason);
++        this.lastDiagnosis.set(d.requestId, {reason:d.reason, at:now});
++      }
++    }
++    if (this.lastDiagnosis.size > 500) this.lastDiagnosis.clear();
++    for (const decision of diagnoses) {
++      if (!decision.match) continue;
++      const match = decision.match;
+       const success = await this.requests.autoLinkManuallyQueuedRequest(
+         match.requestId, match.itemGuid, match.scheduledStartTime
+       );
+--- a/server/PlayItLiveApiClient.ts
++++ b/server/PlayItLiveApiClient.ts
+@@ -165,7 +165,7 @@
+     album: string;
+     tags: string;
+     trackGroups: string;
+-    sourceClockGuid: string;
++    sourceClockGuid?: string | null;
+     path: string;
+ }
+ 
 --- a/tests/manual-queue-detection.test.mjs
 +++ b/tests/manual-queue-detection.test.mjs
-@@ -9,7 +9,9 @@
- const recording='CALVIN-HARRIS-REAL-PLAYIT-GUID';
- const request = (patch = {}) => ({
-  id:'listener-1',trackGuid:recording,status:'pending',requestedAt:ago(3),
-- manualQueueBaselineCapturedAt:ago(3),manualQueueBaselineItemGuids:[],
-+ manualQueueBaselineCapturedAt:ago(3),
-+ manualQueueBaselineWindowEnd: new Date(NOW + 3 * 60 * 60_000 + 30 * 60_000),
-+ manualQueueBaselineItemGuids:[],
-  autoProcessAt:ago(-2), ...patch,
+@@ -1,7 +1,7 @@
+ /** Run: node --experimental-strip-types --test tests/manual-queue-detection.test.mjs */
+ import {test} from 'node:test';
+ import assert from 'node:assert/strict';
+-import { captureManualQueueBaseline, findNewManualQueueMatches } from '../server/ManualQueueDetection.ts';
++import { captureManualQueueBaseline, findNewManualQueueMatches, diagnoseManualQueueMatches } from '../server/ManualQueueDetection.ts';
+ 
+ const NOW = Date.parse('2026-12-07T11:00:00Z');
+ const when = (mins) => new Date(NOW + mins * 60_000).toISOString();
+@@ -106,3 +106,37 @@
+  const rs=[request()];const is=[item()];const before=JSON.stringify([rs,is]);match(rs,is);
+  assert.equal(JSON.stringify([rs,is]),before);
  });
- const item=(patch={})=>({
-@@ -39,6 +41,26 @@
- test('unknown provenance of playout item fails closed',()=>{
-  const i=item();delete i.sourceClockGuid;
-  assert.equal(match(undefined,[i]).length,0);
-+});
-+test('missing coverage metadata from old two-hour deployment fails closed',()=>{
-+ assert.equal(match([request({manualQueueBaselineWindowEnd:undefined})]).length,0);
-+});
-+test('song outside ORIGINAL baseline coverage is not claimed even if newly visible',()=>{
-+ const r=request({manualQueueBaselineWindowEnd:new Date(NOW+10*60_000)});
-+ assert.equal(match([r]).length,0);
-+});
-+test('pre-existing track two hours away is remembered by the widened baseline',()=>{
-+ const before=[item({guid:'pre-existing-midnight',startTime:when(115)})];
-+ const ids=captureManualQueueBaseline(before,recording);
-+ assert.equal(match([request({manualQueueBaselineItemGuids:ids})], before).length,0);
-+});
-+test('manual item almost two hours ahead can be confidently linked',()=>{
-+ assert.equal(match(undefined,[item({startTime:when(115)})]).length,1);
-+});
-+test('a track scheduled after three hours from submission is not auto-claimed',()=>{
-+ const r=request({requestedAt:ago(179),manualQueueBaselineCapturedAt:ago(179),
-+ manualQueueBaselineWindowEnd:new Date(NOW+3*60*60_000)});
-+ assert.equal(match([r],[item({startTime:when(20)})]).length,0);
- });
- test('no baseline (pre-deployment or API unavailable) fails closed',()=>{
-  assert.equal(match([request({manualQueueBaselineItemGuids:undefined})]).length,0);
---- a/tests/playit-hour-window.test.mjs
-+++ b/tests/playit-hour-window.test.mjs
-@@ -0,0 +1,23 @@
-+import { test } from 'node:test';
-+import assert from 'node:assert/strict';
-+import { makeConsecutivePlayoutHours } from '../server/PlayItHourWindow.ts';
 +
-+test('uses PlayIt station clock hour rather than UTC 00 minute', () => {
-+ const first=new Date('2026-12-07T09:30:00Z');
-+ assert.deepEqual(makeConsecutivePlayoutHours(first,4).map(d=>d.toISOString()), [
-+  '2026-12-07T09:30:00.000Z','2026-12-07T10:30:00.000Z',
-+  '2026-12-07T11:30:00.000Z','2026-12-07T12:30:00.000Z',
-+ ]);
++// Live data may explicitly serialise the absence of a source clock as null.
++test('null clock source on a genuinely new exact PlayIt item is accepted',()=>{
++ assert.equal(match(undefined,[item({sourceClockGuid:null})]).length,1);
 +});
-+test('crosses UTC day and daylight-hour boundaries by adding exact elapsed hours', () => {
-+ const hours=makeConsecutivePlayoutHours(new Date('2026-12-07T22:30:00Z'),4);
-+ assert.deepEqual(hours.map(d=>d.toISOString()),[
-+  '2026-12-07T22:30:00.000Z','2026-12-07T23:30:00.000Z',
-+  '2026-12-08T00:30:00.000Z','2026-12-08T01:30:00.000Z',
-+ ]);
++test('null source does NOT override a baseline item already present',()=>{
++ assert.equal(match([request({manualQueueBaselineItemGuids:['manual-slot-1']})],
++                    [item({sourceClockGuid:null})]).length,0);
 +});
-+test('rejects invalid date and unreasonable number of hours',()=>{
-+ assert.throws(()=>makeConsecutivePlayoutHours(new Date('bad'),4));
-+ assert.throws(()=>makeConsecutivePlayoutHours(new Date(),0));
-+ assert.throws(()=>makeConsecutivePlayoutHours(new Date(),999));
++test('null source does NOT override competing or duplicate recordings',()=>{
++ assert.equal(match([request(),request({id:'another',sourceClockGuid:null})],
++                    [item({sourceClockGuid:null})]).length,0);
++ assert.equal(match(undefined,[item({sourceClockGuid:null}),item({guid:'second',sourceClockGuid:null})]).length,0);
++});
++test('diagnostic makes a rejected source clock explicit',()=>{
++ const d=diagnoseManualQueueMatches([request()],[item({sourceClockGuid:'rotation-clock'})],NOW);
++ assert.deepEqual(d.map(x=>x.reason),['scheduled-by-clock']);
++});
++test('diagnostic shows unknown provenance rather than falsely fulfilling',()=>{
++ const i=item();delete i.sourceClockGuid;
++ const d=diagnoseManualQueueMatches([request()],[i],NOW);
++ assert.deepEqual(d.map(x=>x.reason),['missing-playit-provenance']);
++});
++test('diagnostic distinguishes missing baseline from pre-existing song',()=>{
++ assert.equal(diagnoseManualQueueMatches([request({manualQueueBaselineItemGuids:undefined})],[item()],NOW)[0].reason,
++              'missing-baseline');
++ assert.equal(diagnoseManualQueueMatches([request({manualQueueBaselineItemGuids:['manual-slot-1']})],[item()],NOW)[0].reason,
++              'already-present-when-requested');
++});
++test('diagnostic reports a valid, new manually queued recording',()=>{
++ const d=diagnoseManualQueueMatches([request()],[item({sourceClockGuid:null})],NOW);
++ assert.equal(d[0].reason,'eligible');
++ assert.equal(d[0].match.itemGuid,'manual-slot-1');
 +});

@@ -165,7 +165,7 @@ export interface PlayoutLogItem {
     album: string;
     tags: string;
     trackGroups: string;
-    sourceClockGuid: string;
+    sourceClockGuid?: string | null;
     path: string;
 }
 

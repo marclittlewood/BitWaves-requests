@@ -32,64 +32,108 @@ export function captureManualQueueBaseline(snapshot: PlayoutLogItem[], trackGuid
     .map(item => id(item.guid))));
 }
 
-export function findNewManualQueueMatches(
-  requests: RequestDto[],
-  snapshot: PlayoutLogItem[],
-  nowMs = Date.now(),
-): ManualQueueMatch[] {
-  // Pending, processing and held are all competitors, even where a baseline
-  // could not be recorded. Never assign one item to two listener requests.
+export type ManualQueueReason =
+  | 'eligible'
+  | 'missing-track-id'
+  | 'duplicate-active-requests'
+  | 'missing-baseline'
+  | 'invalid-baseline'
+  | 'baseline-out-of-range'
+  | 'request-too-old'
+  | 'no-matching-upcoming-track'
+  | 'multiple-upcoming-copies'
+  | 'already-present-when-requested'
+  | 'already-assigned-to-another-request'
+  | 'scheduled-by-clock'
+  | 'missing-playit-provenance';
+
+export interface ManualQueueDiagnostic {
+  requestId: string;
+  reason: ManualQueueReason;
+  /** Included only when the match is safe enough to process. */
+  match?: ManualQueueMatch;
+}
+
+/**
+ * Diagnoses why manual queue detection accepts or rejects each active request.
+ * The core auto-processor and the diagnostic logs use the SAME decisions.
+ * A null `sourceClockGuid` is an explicit PlayIt 'no clock' value and is
+ * equivalent to an empty string. An ABSENT property remains untrusted.
+ */
+export function diagnoseManualQueueMatches(
+  requests: RequestDto[], snapshot: PlayoutLogItem[], nowMs = Date.now(),
+): ManualQueueDiagnostic[] {
   const active = requests.filter(r => ['pending','held','processing'].includes(r.status));
   const countByTrack = new Map<string, number>();
-  for (const r of active) {
-    const key = id(r.trackGuid);
+  for (const req of active) {
+    const key = id(req.trackGuid);
     if (key) countByTrack.set(key, (countByTrack.get(key) || 0) + 1);
   }
   const owned = new Set(requests
     .filter(r => r.status === 'processed')
     .map(r => id(r.assignedPlayoutItemGuid)).filter(Boolean));
-  const candidates: ManualQueueMatch[] = [];
+  const decisions: ManualQueueDiagnostic[] = [];
 
   for (const req of active) {
     if (req.status !== 'pending' && req.status !== 'held') continue;
+    const reject = (reason: ManualQueueReason) => { decisions.push({requestId:req.id,reason}); };
     const key = id(req.trackGuid);
-    if (!key || countByTrack.get(key) !== 1) continue;
-    // Existing requests created before deployment (or during an API outage)
-    // must NOT be auto-processed retroactively.
+    if (!key) { reject('missing-track-id'); continue; }
+    if (countByTrack.get(key) !== 1) { reject('duplicate-active-requests'); continue; }
     if (!Array.isArray(req.manualQueueBaselineItemGuids) ||
         !(req.manualQueueBaselineCapturedAt instanceof Date) ||
-        !Number.isFinite(req.manualQueueBaselineCapturedAt.getTime()) ||
-        !(req.manualQueueBaselineWindowEnd instanceof Date) ||
-        !Number.isFinite(req.manualQueueBaselineWindowEnd.getTime())) continue;
+        !(req.manualQueueBaselineWindowEnd instanceof Date)) {
+      reject('missing-baseline'); continue;
+    }
     const requested = new Date(req.requestedAt).getTime();
     const captured = req.manualQueueBaselineCapturedAt.getTime();
     const coveredThrough = req.manualQueueBaselineWindowEnd.getTime();
-    if (!Number.isFinite(requested) || requested > nowMs ||
-        requested < nowMs - MAX_REQUEST_AGE_MS ||
-        captured > nowMs || Math.abs(captured - requested) > 30_000 ||
-        coveredThrough < captured + 3 * 60 * 60 * 1000) continue;
-
+    if (![requested,captured,coveredThrough].every(Number.isFinite) ||
+        requested > nowMs || captured > nowMs || Math.abs(captured-requested) > 30_000) {
+      reject('invalid-baseline'); continue;
+    }
+    if (requested < nowMs - MAX_REQUEST_AGE_MS) {
+      reject('request-too-old'); continue;
+    }
+    if (coveredThrough < captured + 3 * 60 * 60 * 1000) {
+      reject('baseline-out-of-range'); continue;
+    }
     const before = new Set(req.manualQueueBaselineItemGuids.map(id));
-    // Exclude ambiguity: if two valid future copies of this exact recording
-    // exist (including normal clock tracks), do not guess which was added.
-    const allUpcoming = snapshot.filter(item => {
+    const upcoming = snapshot.filter(item => {
       if (!item || item.type !== 'track' || id(item.trackGuid) !== key || !id(item.guid) ||
           item.hasPlayed || item.isInPast || item.willSkip || item.isSoftDeleted || item.isInvalid) return false;
       const starts = time(item.startTime);
       return Number.isFinite(starts) && starts > nowMs + 5_000 &&
              starts < nowMs + MAX_UPCOMING_MS &&
              starts < requested + MAX_UPCOMING_MS &&
-             // Never claim a track outside what was originally scanned.
              starts < coveredThrough;
     });
-    if (allUpcoming.length !== 1) continue;
-    const item = allUpcoming[0];
+    if (!upcoming.length) { reject('no-matching-upcoming-track'); continue; }
+    if (upcoming.length !== 1) { reject('multiple-upcoming-copies'); continue; }
+    const item = upcoming[0];
     const itemGuid = id(item.guid);
-    if (before.has(itemGuid) || owned.has(itemGuid)) continue;
-    // An existing clock-generated recording is NOT evidence of an announcer
-    // adding a request. Fail closed if sourceClockGuid is missing altogether.
-    if (typeof item.sourceClockGuid !== 'string' || item.sourceClockGuid.trim() !== '') continue;
-    candidates.push({requestId:req.id,itemGuid:item.guid,scheduledStartTime:new Date(time(item.startTime))});
+    if (before.has(itemGuid)) { reject('already-present-when-requested'); continue; }
+    if (owned.has(itemGuid)) { reject('already-assigned-to-another-request'); continue; }
+    // A string clock GUID is strong evidence of ordinary scheduled rotation.
+    // PlayIt can serialise 'no source clock' as either an empty string OR null.
+    // An altogether missing field is unsafe: don't guess or change the request.
+    if (typeof item.sourceClockGuid === 'string') {
+      if (item.sourceClockGuid.trim() !== '') { reject('scheduled-by-clock'); continue; }
+    } else if (item.sourceClockGuid !== null) {
+      reject('missing-playit-provenance'); continue;
+    }
+    decisions.push({
+      requestId:req.id, reason:'eligible',
+      match: {requestId:req.id, itemGuid:item.guid,
+              scheduledStartTime:new Date(time(item.startTime))},
+    });
   }
-  return candidates;
+  return decisions;
+}
+
+export function findNewManualQueueMatches(
+  requests: RequestDto[], snapshot: PlayoutLogItem[], nowMs = Date.now(),
+): ManualQueueMatch[] {
+  return diagnoseManualQueueMatches(requests,snapshot,nowMs)
+    .flatMap(decision => decision.match ? [decision.match] : []);
 }

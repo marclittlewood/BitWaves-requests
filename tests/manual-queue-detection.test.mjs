@@ -1,7 +1,7 @@
 /** Run: node --experimental-strip-types --test tests/manual-queue-detection.test.mjs */
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import { captureManualQueueBaseline, findNewManualQueueMatches } from '../server/ManualQueueDetection.ts';
+import { captureManualQueueBaseline, findNewManualQueueMatches, diagnoseManualQueueMatches } from '../server/ManualQueueDetection.ts';
 
 const NOW = Date.parse('2026-12-07T11:00:00Z');
 const when = (mins) => new Date(NOW + mins * 60_000).toISOString();
@@ -105,4 +105,38 @@ test('unrelated song does not affect correct track matching',()=>{
 test('does not mutate request or original PlayIt snapshot',()=>{
  const rs=[request()];const is=[item()];const before=JSON.stringify([rs,is]);match(rs,is);
  assert.equal(JSON.stringify([rs,is]),before);
+});
+
+// Live data may explicitly serialise the absence of a source clock as null.
+test('null clock source on a genuinely new exact PlayIt item is accepted',()=>{
+ assert.equal(match(undefined,[item({sourceClockGuid:null})]).length,1);
+});
+test('null source does NOT override a baseline item already present',()=>{
+ assert.equal(match([request({manualQueueBaselineItemGuids:['manual-slot-1']})],
+                    [item({sourceClockGuid:null})]).length,0);
+});
+test('null source does NOT override competing or duplicate recordings',()=>{
+ assert.equal(match([request(),request({id:'another',sourceClockGuid:null})],
+                    [item({sourceClockGuid:null})]).length,0);
+ assert.equal(match(undefined,[item({sourceClockGuid:null}),item({guid:'second',sourceClockGuid:null})]).length,0);
+});
+test('diagnostic makes a rejected source clock explicit',()=>{
+ const d=diagnoseManualQueueMatches([request()],[item({sourceClockGuid:'rotation-clock'})],NOW);
+ assert.deepEqual(d.map(x=>x.reason),['scheduled-by-clock']);
+});
+test('diagnostic shows unknown provenance rather than falsely fulfilling',()=>{
+ const i=item();delete i.sourceClockGuid;
+ const d=diagnoseManualQueueMatches([request()],[i],NOW);
+ assert.deepEqual(d.map(x=>x.reason),['missing-playit-provenance']);
+});
+test('diagnostic distinguishes missing baseline from pre-existing song',()=>{
+ assert.equal(diagnoseManualQueueMatches([request({manualQueueBaselineItemGuids:undefined})],[item()],NOW)[0].reason,
+              'missing-baseline');
+ assert.equal(diagnoseManualQueueMatches([request({manualQueueBaselineItemGuids:['manual-slot-1']})],[item()],NOW)[0].reason,
+              'already-present-when-requested');
+});
+test('diagnostic reports a valid, new manually queued recording',()=>{
+ const d=diagnoseManualQueueMatches([request()],[item({sourceClockGuid:null})],NOW);
+ assert.equal(d[0].reason,'eligible');
+ assert.equal(d[0].match.itemGuid,'manual-slot-1');
 });
