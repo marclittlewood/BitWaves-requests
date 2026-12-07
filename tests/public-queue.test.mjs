@@ -111,3 +111,52 @@ test('Admin cannot select a played, skipped or elapsed item',()=>{
   for (const variant of [{hasPlayed:true},{isInPast:true},{willSkip:true},{startTime:ago(10)}])
     assert.equal(findUniqueUpcomingRecording([item(variant)],'ultravox-guid',[],NOW),null);
 });
+
+// Regression: a manually queued Pending request MUST expose an ETA to the public API.
+test('Recent Pending request with one exact future recording returns scheduled ETA',()=>{
+  const result=run([req('pending')],[item()]);
+  assert.equal(result.total,1);
+  assert.equal(result.items[0].status,'scheduled');
+  assert.equal(result.items[0].expectedPlayTime,future);
+  assert.equal(result.items[0].timingSource,'matching-track');
+  assert.match(result.items[0].timingNote,/still pending/);
+});
+test('Matching Pending request remains pending in source data: no processing side effect',()=>{
+  const r=req('pending');
+  const before=JSON.stringify(r);
+  run([r],[item()]);
+  assert.equal(JSON.stringify(r),before);
+});
+test('Processing request with a unique exact item also gets an ETA',()=>{
+  const result=run([req('processing')],[item()]);
+  assert.equal(result.items[0].status,'scheduled');
+  assert.equal(result.items[0].expectedPlayTime,future);
+});
+test('Two pending requests for one recording do not both claim one song',()=>{
+  const result=run([req('pending'),req('pending',{id:'req2'})],[item()]);
+  assert.equal(result.total,2);
+  assert.equal(result.items[0].expectedPlayTime,undefined);
+  assert.equal(result.items[1].expectedPlayTime,undefined);
+});
+test('Pending and Held requests for same recording cannot both claim ETA',()=>{
+  const result=run([req('pending'),req('held',{id:'held2'})],[item()]);
+  assert.equal(result.total,1);
+  assert.equal(result.items[0].status,'pending');
+});
+test('One Pending request with two upcoming copies is ambiguous',()=>{
+  const result=run([req('pending')],[item(),item({guid:'second'})]);
+  assert.equal(result.items[0].status,'pending');
+  assert.equal(result.items[0].expectedPlayTime,undefined);
+});
+test('Pending ETA only attaches to exact recording GUID, not similar title',()=>{
+  const result=run([req('pending')],[item({trackGuid:'DIFFERENT'})]);
+  assert.equal(result.items[0].status,'pending');
+  assert.equal(result.items[0].expectedPlayTime,undefined);
+});
+test('Pending ETA must not attach to a song owned by another processed request',()=>{
+  const auto=req('processed',{id:'auto',assignedPlayoutItemGuid:'item-123'});
+  const result=run([auto,req('pending',{id:'pending'})],[item()]);
+  const pending=result.items.find(e=>e.id==='pending');
+  assert.equal(pending.status,'pending');
+  assert.equal(pending.expectedPlayTime,undefined);
+});

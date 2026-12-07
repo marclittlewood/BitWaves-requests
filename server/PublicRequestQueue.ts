@@ -68,9 +68,11 @@ export function findUniqueUpcomingRecording(
  * Compose the existing public queue from the *actual* PlayIt playout items.
  *
  * Assigned requests: resolve exact playout-item GUID AND the intended track GUID.
- * Manually queued requests: only surface a recent Held request if precisely one
- * unmatched item of that exact track GUID exists and there's only one eligible
- * Held request for it. A title match alone is NEVER sufficient.
+ * Manually queued requests: a recent Pending, Processing, or Held request can
+ * display an ETA when precisely one unassigned upcoming PlayIt item matches
+ * its exact recording GUID and only one eligible request targets that recording.
+ * This is a display-only match. It does not mark the request processed, place
+ * the request on Hold, or prevent the automatic processor running.
  *
  * Held requests remain HELD in storage. This function has no side effects and
  * does not cause PlayIt to schedule or process anything.
@@ -100,15 +102,27 @@ export function buildPublicRequestQueue(
   const ownedItemGuids = new Set(active
     .filter(r => r.status === 'processed' && r.assignedPlayoutItemGuid)
     .map(r => normalizedGuid(r.assignedPlayoutItemGuid)));
-  const held = active.filter(r => r.status === 'held' &&
+  // Include pending/processing in the uniqueness check, otherwise a held request
+  // could claim the same queued song as another active listener's request.
+  const manualCandidates = active.filter(r =>
+    (r.status === 'pending' || r.status === 'processing' || r.status === 'held') &&
     Number.isFinite(validRequestTime(r)) &&
     nowMs - validRequestTime(r) >= 0 &&
     nowMs - validRequestTime(r) < MAX_MANUAL_REQUEST_AGE_MS);
-  const heldCountByTrack = new Map<string, number>();
-  for (const r of held) {
+  const candidateCountByTrack = new Map<string, number>();
+  for (const r of manualCandidates) {
     const id = normalizedGuid(r.trackGuid);
     if (!id) continue;
-    heldCountByTrack.set(id, (heldCountByTrack.get(id) ?? 0) + 1);
+    candidateCountByTrack.set(id, (candidateCountByTrack.get(id) ?? 0) + 1);
+  }
+
+  function uniqueManualMatch(r: RequestDto): PlayoutLogItem | null {
+    if (liveSnapshot === null || !manualCandidates.includes(r)) return null;
+    const trackId = normalizedGuid(r.trackGuid);
+    if (!trackId || candidateCountByTrack.get(trackId) !== 1) return null;
+    const matches = (liveByTrack.get(trackId) ?? [])
+      .filter(item => !ownedItemGuids.has(normalizedGuid(item.guid)));
+    return matches.length === 1 ? matches[0] : null;
   }
 
   const visible: Candidate[] = [];
@@ -122,9 +136,23 @@ export function buildPublicRequestQueue(
     };
 
     if (r.status === 'pending' || r.status === 'processing') {
-      visible.push({
-        entry: { ...base, status: r.status }, sortTime: requestedAt, scheduled: false,
-      });
+      const matched = uniqueManualMatch(r);
+      if (matched) {
+        const when = timeOf(matched.startTime);
+        visible.push({
+          entry: {
+            ...base, status: 'scheduled', expectedPlayTime: new Date(when).toISOString(),
+            timingSource: 'matching-track',
+            timingNote: 'Matching recording is queued. Request still ' + r.status +
+              '; it may still be processed automatically unless placed on Hold or linked by an admin.',
+          },
+          sortTime: when, scheduled: true,
+        });
+      } else {
+        visible.push({
+          entry: { ...base, status: r.status }, sortTime: requestedAt, scheduled: false,
+        });
+      }
       continue;
     }
 
@@ -156,14 +184,12 @@ export function buildPublicRequestQueue(
       continue;
     }
 
-    if (r.status === 'held' && liveSnapshot !== null && held.includes(r)) {
-      const trackId = normalizedGuid(r.trackGuid);
-      if (!trackId || heldCountByTrack.get(trackId) !== 1) continue;
-      // A manually inserted track is not assigned to the request, so accept
-      // only one UNASSIGNED occurrence of the exact library recording GUID.
-      const matches = (liveByTrack.get(trackId) ?? []).filter(item => !ownedItemGuids.has(normalizedGuid(item.guid)));
-      if (matches.length !== 1) continue;
-      const when = timeOf(matches[0].startTime);
+    if (r.status === 'held') {
+      // Held requests only appear publicly if a unique, exact upcoming copy
+      // exists. The Hold itself remains unchanged in the request database.
+      const matched = uniqueManualMatch(r);
+      if (!matched) continue;
+      const when = timeOf(matched.startTime);
       visible.push({
         entry: {
           ...base, status: 'scheduled', expectedPlayTime: new Date(when).toISOString(),
