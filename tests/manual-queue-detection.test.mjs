@@ -38,9 +38,11 @@ test('old pre-existing queue item is never automatically claimed',()=>{
 test('regular clock-generated rotation song is never claimed',()=>{
  assert.equal(match(undefined,[item({sourceClockGuid:'clock-guid'})]).length,0);
 });
-test('unknown provenance of playout item fails closed',()=>{
+test('missing provenance can link only a unique NEW exact item during initial 5 minutes',()=>{
  const i=item();delete i.sourceClockGuid;
- assert.equal(match(undefined,[i]).length,0);
+ assert.equal(match(undefined,[i]).length,1);
+ assert.equal(match([request({manualQueueBaselineItemGuids:['manual-slot-1']})],[i]).length,0);
+ assert.equal(match([request({requestedAt:ago(6),manualQueueBaselineCapturedAt:ago(6)})],[i]).length,0);
 });
 test('missing coverage metadata from old two-hour deployment fails closed',()=>{
  assert.equal(match([request({manualQueueBaselineWindowEnd:undefined})]).length,0);
@@ -124,10 +126,11 @@ test('diagnostic makes a rejected source clock explicit',()=>{
  const d=diagnoseManualQueueMatches([request()],[item({sourceClockGuid:'rotation-clock'})],NOW);
  assert.deepEqual(d.map(x=>x.reason),['scheduled-by-clock']);
 });
-test('diagnostic shows unknown provenance rather than falsely fulfilling',()=>{
+test('diagnostic reports weaker baseline-only evidence for omitted PlayIt provenance',()=>{
  const i=item();delete i.sourceClockGuid;
  const d=diagnoseManualQueueMatches([request()],[i],NOW);
- assert.deepEqual(d.map(x=>x.reason),['missing-playit-provenance']);
+ assert.deepEqual(d.map(x=>x.reason),['eligible-baseline-only']);
+ assert.equal(d[0].match?.itemGuid,'manual-slot-1');
 });
 test('diagnostic distinguishes missing baseline from pre-existing song',()=>{
  assert.equal(diagnoseManualQueueMatches([request({manualQueueBaselineItemGuids:undefined})],[item()],NOW)[0].reason,
@@ -137,6 +140,27 @@ test('diagnostic distinguishes missing baseline from pre-existing song',()=>{
 });
 test('diagnostic reports a valid, new manually queued recording',()=>{
  const d=diagnoseManualQueueMatches([request()],[item({sourceClockGuid:null})],NOW);
- assert.equal(d[0].reason,'eligible');
+ assert.equal(d[0].reason,'eligible-baseline-only');
  assert.equal(d[0].match.itemGuid,'manual-slot-1');
+});
+
+test('unknown provenance after 5 minute window remains unlinked',()=>{
+ const r=request({requestedAt:ago(6),manualQueueBaselineCapturedAt:ago(6)});
+ const i=item(); delete i.sourceClockGuid;
+ const d=diagnoseManualQueueMatches([r],[i],NOW);
+ assert.equal(d[0].reason,'provenance-unknown-outside-safety-window');
+ assert.equal(d[0].match,undefined);
+});
+test('known clock provenance is never overridden by the baseline-only fallback',()=>{
+ const i=item({sourceClockGuid:'a-real-clock-guid'});
+ assert.equal(match(undefined,[i]).length,0);
+});
+test('missing provenance still rejects ambiguous multiple queue copies',()=>{
+ const a=item();delete a.sourceClockGuid;
+ const b=item({guid:'second-copy'});delete b.sourceClockGuid;
+ assert.equal(match(undefined,[a,b]).length,0);
+});
+test('missing provenance still rejects duplicate active listener requests',()=>{
+ const i=item();delete i.sourceClockGuid;
+ assert.equal(match([request(),request({id:'other'})],[i]).length,0);
 });

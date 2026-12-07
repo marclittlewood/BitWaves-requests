@@ -34,6 +34,8 @@ export function captureManualQueueBaseline(snapshot: PlayoutLogItem[], trackGuid
 
 export type ManualQueueReason =
   | 'eligible'
+  | 'eligible-baseline-only'
+  | 'provenance-unknown-outside-safety-window'
   | 'missing-track-id'
   | 'duplicate-active-requests'
   | 'missing-baseline'
@@ -57,8 +59,10 @@ export interface ManualQueueDiagnostic {
 /**
  * Diagnoses why manual queue detection accepts or rejects each active request.
  * The core auto-processor and the diagnostic logs use the SAME decisions.
- * A null `sourceClockGuid` is an explicit PlayIt 'no clock' value and is
- * equivalent to an empty string. An ABSENT property remains untrusted.
+ * PlayIt can omit `sourceClockGuid` entirely. When it does, only a unique
+ * NEW exact-recording playout item absent from the captured baseline may
+ * be linked, and only during the initial five minutes of the request.
+ * This is inference from queue change, NOT proof of the user who inserted it.
  */
 export function diagnoseManualQueueMatches(
   requests: RequestDto[], snapshot: PlayoutLogItem[], nowMs = Date.now(),
@@ -114,16 +118,22 @@ export function diagnoseManualQueueMatches(
     const itemGuid = id(item.guid);
     if (before.has(itemGuid)) { reject('already-present-when-requested'); continue; }
     if (owned.has(itemGuid)) { reject('already-assigned-to-another-request'); continue; }
-    // A string clock GUID is strong evidence of ordinary scheduled rotation.
-    // PlayIt can serialise 'no source clock' as either an empty string OR null.
-    // An altogether missing field is unsafe: don't guess or change the request.
-    if (typeof item.sourceClockGuid === 'string') {
-      if (item.sourceClockGuid.trim() !== '') { reject('scheduled-by-clock'); continue; }
-    } else if (item.sourceClockGuid !== null) {
-      reject('missing-playit-provenance'); continue;
+    // When PlayIt explicitly identifies a clock, NEVER auto-link.
+    if (typeof item.sourceClockGuid === 'string' && item.sourceClockGuid.trim() !== '') {
+      reject('scheduled-by-clock'); continue;
+    }
+    // The live PlayIt playout-log API can omit this optional field altogether.
+    // A missing/null field is NOT evidence of manual insertion. Our secondary
+    // evidence is the exact, unique, newly introduced playout item GUID plus
+    // the pre-request baseline. To limit false positives from ordinary clock
+    // regeneration, only use that weaker evidence during the request's initial
+    // five-minute auto-processing window. Do not reclassify old requests.
+    const missingProvenance = item.sourceClockGuid == null;
+    if (missingProvenance && (nowMs - requested > 5 * 60_000)) {
+      reject('provenance-unknown-outside-safety-window'); continue;
     }
     decisions.push({
-      requestId:req.id, reason:'eligible',
+      requestId:req.id, reason:missingProvenance ? 'eligible-baseline-only' : 'eligible',
       match: {requestId:req.id, itemGuid:item.guid,
               scheduledStartTime:new Date(time(item.startTime))},
     });
