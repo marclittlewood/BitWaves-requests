@@ -131,20 +131,24 @@ export class RequestAgent {
      * Avoid a remote API round-trip for every listener refreshing the queue.
      * Failed requests are never cached beyond the current attempt.
      */
-    async getLiveScheduleSnapshot(): Promise<PlayoutLogItem[]> {
+    async getLiveScheduleSnapshot(forceFresh = false): Promise<PlayoutLogItem[]> {
         const cached = this.liveSnapshot;
-        if (cached && Date.now() - cached.fetchedAt < 20_000) return cached.value;
+        if (!forceFresh && cached && Date.now() - cached.fetchedAt < 20_000) return cached.value;
 
         const run = (async (): Promise<PlayoutLogItem[]> => {
-            const current = await this.playItLiveApiClient.getCurrentPlayoutLogItem();
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 6000);
+            try {
+            const current = await this.playItLiveApiClient.getCurrentPlayoutLogItem(controller.signal);
             const start = new Date(current.hourStartTime);
             if (Number.isNaN(start.getTime())) throw new Error('Invalid current PlayIt hour start');
             const next = new Date(start.getTime() + 60 * 60 * 1000);
             const [thisHour, nextHour] = await Promise.all([
-                this.playItLiveApiClient.getPlayoutLogItems(start),
-                this.playItLiveApiClient.getPlayoutLogItems(next),
+                this.playItLiveApiClient.getPlayoutLogItems(start, controller.signal),
+                this.playItLiveApiClient.getPlayoutLogItems(next, controller.signal),
             ]);
             return [...thisHour, ...nextHour];
+            } finally { clearTimeout(timeout); }
         })();
         this.liveSnapshot = { fetchedAt: Date.now(), value: run };
         try { return await run; }

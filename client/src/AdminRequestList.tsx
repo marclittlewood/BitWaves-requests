@@ -131,6 +131,12 @@ function SectionTable({
                       <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-gray-100">
                         {r.status === 'deleted' ? 'Deleted' : (r.status || (r.processedAt ? 'processed' : 'pending'))}
                       </span>
+                      {r.status === 'processed' && r.assignmentSource === 'announcer-manual-detected' && (
+                        <div className="text-xs text-green-700 mt-1">Matched manual PlayIt entry automatically</div>
+                      )}
+                      {r.status === 'processed' && r.assignmentSource === 'announcer-manual-linked' && (
+                        <div className="text-xs text-gray-600 mt-1">Linked to manual PlayIt entry by admin</div>
+                      )}
                     </td>
                     
                   </tr>

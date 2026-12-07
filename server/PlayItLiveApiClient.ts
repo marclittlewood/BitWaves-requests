@@ -30,8 +30,9 @@ export class PlayItLiveApiClient {
         return await this.readJson<TrackListResponse>(response, 'fetch PlayIt tracks');
     }
 
-    async getCurrentPlayoutLogItem() {
+    async getCurrentPlayoutLogItem(signal?: AbortSignal) {
         const response = await fetch(`${this.baseUrl}/api/control/liveAssist/playoutLog/currentItem`, {
+            signal,
             headers: {
                 'Authorization': `Bearer ${this.apiKey}`
             }
@@ -40,12 +41,13 @@ export class PlayItLiveApiClient {
         return await this.readJson<PlayoutLogItem>(response, 'fetch current PlayIt playout item');
     }
 
-    async getPlayoutLogItems(hourStartTime: Date) {
+    async getPlayoutLogItems(hourStartTime: Date, signal?: AbortSignal) {
         const url = new URL(`${this.baseUrl}/api/control/liveAssist/playoutLog/items`);
         url.searchParams.append('hour', hourStartTime.toISOString());
         url.searchParams.append('includeEmpty', 'true');
 
         const response = await fetch(url.toString(), {
+            signal,
             headers: {
                 'Authorization': `Bearer ${this.apiKey}`
             }

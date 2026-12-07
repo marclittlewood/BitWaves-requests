@@ -9,6 +9,7 @@ import { RequestAgent } from './RequestAgent';
 import { authenticateJWT, login } from './auth';
 import { SettingsDto } from '../shared/SettingsDto';
 import { buildPublicRequestQueue, findUniqueUpcomingRecording } from './PublicRequestQueue';
+import { captureManualQueueBaseline } from './ManualQueueDetection';
 
 if (process.env.NODE_ENV !== 'production') {
  dotenv.config();
@@ -159,12 +160,26 @@ app.post('/api/requestTrack', async (req: Request, res: Response) => {
 
   const foundTrack = tracks.getTrackByGuid(trackGuid);
   const trackArtistTitle = foundTrack?.artistTitle;
+  // Snapshot the EXISTING queue before accepting the listener request.
+  // If PlayIt is offline, the request still works normally but cannot be
+  // automatically linked to a manually inserted song without staff review.
+  let manualBaseline: {capturedAt: Date; itemGuids: string[]} | undefined;
+  try {
+   const snapshot = await requestAgent.getLiveScheduleSnapshot(true);
+   manualBaseline = {
+    capturedAt: new Date(),
+    itemGuids: captureManualQueueBaseline(snapshot, trackGuid),
+   };
+  } catch (error) {
+   console.warn('Manual queue baseline unavailable for new request; normal request processing retained.');
+  }
   const addedRequest = await requests.addRequest(
    trackGuid,
    requestedBy,
    trimmedMessage,
    clientIp,
-   trackArtistTitle
+   trackArtistTitle,
+   manualBaseline
   );
 
   // Returning the ID allows the BitWaves website to highlight this listener's
@@ -271,6 +286,19 @@ app.post('/api/requests/:id/unhold', authenticateJWT, async (req: Request, res: 
 app.post('/api/requests/:id/process', authenticateJWT, async (req: Request, res: Response) => {
  try {
   const id = req.params.id;
+
+  // An announcer may have placed this song manually moments before clicking
+  // Process Now. Check fresh schedule evidence BEFORE claiming a second slot.
+  const checked = await requestProcessor.checkManuallyQueuedNow();
+  if (!checked) {
+   res.status(409).json({ success: false, message: 'Request processor busy; refresh and retry.' }); return;
+  }
+  const currentList = await requests.getRequests('all', Number.MAX_SAFE_INTEGER);
+  const currentRequest = currentList.find(r => r.id === id);
+  if (currentRequest?.status === 'processed' &&
+      currentRequest.assignmentSource === 'announcer-manual-detected') {
+   res.json({ success: true, status: 'processed', detectedManual: true }); return;
+  }
 
   // Load first so we can handle 'held'
   const allBefore = await requests.getRequests('all');

@@ -1,5 +1,6 @@
-import { RequestAgent } from "./RequestAgent";
-import { Requests } from "./Requests";
+import { RequestAgent } from './RequestAgent';
+import { Requests } from './Requests';
+import { findNewManualQueueMatches } from './ManualQueueDetection';
 
 export class RequestProcessor {
   private isRunning = false;
@@ -12,16 +13,54 @@ export class RequestProcessor {
     setInterval(() => {
       this.processRequests().catch(err => console.error('Processor error:', err));
     }, 10000);
-
     this.processRequests().catch(() => {});
   }
 
+  /**
+   * Read-only PlayIt check. Only associates a request when an exact recording
+   * appears as one NEW unclocked playout item after the baseline captured at
+   * submission. The 5-minute automatic processor remains a separate path.
+   */
+  private async linkNewManualQueueItems(forceFresh: boolean): Promise<void> {
+    if (process.env.AUTO_LINK_MANUAL_REQUESTS === 'false') return;
+    const all = await this.requests.getRequests('all', Number.MAX_SAFE_INTEGER);
+    if (!all.some(r => (r.status === 'pending' || r.status === 'held') &&
+        Array.isArray(r.manualQueueBaselineItemGuids))) return;
+    let snapshot;
+    try {
+      snapshot = await this.requestAgent.getLiveScheduleSnapshot(forceFresh);
+    } catch (error) {
+      console.warn('Manual queue check unavailable; no request automatically linked:', error);
+      return;
+    }
+    const matches = findNewManualQueueMatches(all, snapshot);
+    for (const match of matches) {
+      const success = await this.requests.autoLinkManuallyQueuedRequest(
+        match.requestId, match.itemGuid, match.scheduledStartTime
+      );
+      if (success) {
+        console.log('Matched newly queued manual PlayIt item (no playlist edit):', match.requestId);
+      }
+    }
+  }
+
+  /** For the authenticated 'Process Now' action, recheck the manual queue first. */
+  async checkManuallyQueuedNow(): Promise<boolean> {
+    // Fail closed rather than running Process Now concurrently with the timer.
+    if (this.isRunning) return false;
+    this.isRunning = true;
+    try { await this.linkNewManualQueueItems(true); return true; }
+    finally { this.isRunning = false; }
+  }
+
   async processRequests() {
-    // First, auto-release any holds older than the expiry window
-    await this.requests.releaseExpiredHolds();
     if (this.isRunning) return;
     this.isRunning = true;
     try {
+      // Detect before hold expiry and before ANY automatic insertion.
+      const due = await this.requests.getAutoProcessEligible();
+      await this.linkNewManualQueueItems(due.length > 0);
+      await this.requests.releaseExpiredHolds();
       const queue = await this.requests.getAutoProcessEligible();
       if (!queue.length) return;
 
@@ -29,11 +68,13 @@ export class RequestProcessor {
       if (!availableItems.length) return;
 
       for (const request of queue) {
+        // Narrow the final race window: rescan fresh immediately before
+        // claiming an eligible request and editing a PlayIt request slot.
+        await this.linkNewManualQueueItems(true);
         const claimed = await this.requests.setProcessing(request.id, true);
-        if (!claimed) continue;
+        if (!claimed) continue; // already linked or Held during the check
 
         let processed = false;
-
         for (const item of [...availableItems]) {
           try {
             const result = await this.requestAgent.requestTrack(
@@ -49,18 +90,14 @@ export class RequestProcessor {
               const idx = availableItems.indexOf(item);
               if (idx >= 0) availableItems.splice(idx, 1);
               processed = true;
-              console.log(
-                'Processed request:',
-                request.id,
-                result.sweeperTrackGuid ? `(sweeper ${result.sweeperTrackGuid})` : '(no sweeper)'
-              );
+              console.log('Processed request:', request.id,
+                result.sweeperTrackGuid ? `(sweeper ${result.sweeperTrackGuid})` : '(no sweeper)');
               break;
             }
           } catch (e) {
             console.error('Failed processing request', request.id, e);
           }
         }
-
         if (!processed) {
           await this.requests.setProcessing(request.id, false);
           break;

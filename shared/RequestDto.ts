@@ -23,4 +23,10 @@ export interface RequestDto {
   assignedPlayoutItemGuid?: string;
   /** Last known expected start time for the requested song. */
   expectedPlayTime?: Date;
+  /** Exact playout GUIDs already containing this recording at request submission. */
+  manualQueueBaselineItemGuids?: string[];
+  /** Present only if the baseline was successfully captured from PlayIt. */
+  manualQueueBaselineCapturedAt?: Date;
+  /** Staff-only diagnostic of how the request was associated with PlayIt. */
+  assignmentSource?: 'auto-request-slot' | 'announcer-manual-detected' | 'announcer-manual-linked';
 }

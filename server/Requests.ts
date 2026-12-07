@@ -29,6 +29,7 @@ export class Requests {
         autoProcessAt: r.autoProcessAt ? new Date(r.autoProcessAt) : new Date(),
         holdExpiresAt: r.holdExpiresAt ? new Date(r.holdExpiresAt) : undefined,
         expectedPlayTime: r.expectedPlayTime ? new Date(r.expectedPlayTime) : undefined,
+        manualQueueBaselineCapturedAt: r.manualQueueBaselineCapturedAt ? new Date(r.manualQueueBaselineCapturedAt) : undefined,
       }));
       console.log(`Loaded ${this.requests.length} saved requests from ${this.filePath}`);
     } catch (err: any) {
@@ -51,6 +52,7 @@ export class Requests {
         autoProcessAt: new Date(r.autoProcessAt).toISOString(),
         holdExpiresAt: r.holdExpiresAt ? new Date(r.holdExpiresAt).toISOString() : undefined,
         expectedPlayTime: r.expectedPlayTime ? new Date(r.expectedPlayTime).toISOString() : undefined,
+        manualQueueBaselineCapturedAt: r.manualQueueBaselineCapturedAt ? new Date(r.manualQueueBaselineCapturedAt).toISOString() : undefined,
       }));
       await fs.promises.writeFile(this.filePath, JSON.stringify(serialisable, null, 2), 'utf8');
     } catch (err) {
@@ -58,7 +60,10 @@ export class Requests {
     }
   }
 
-  async addRequest(trackGuid: string, requestedBy: string, message?: string, ipAddress?: string, trackArtistTitle?: string) {
+  async addRequest(
+    trackGuid: string, requestedBy: string, message?: string, ipAddress?: string,
+    trackArtistTitle?: string, baseline?: { capturedAt: Date; itemGuids: string[] }
+  ) {
     const now = new Date();
     const req: RequestDto = {
       id: uuidv4(),
@@ -69,6 +74,10 @@ export class Requests {
       ipAddress,
       requestedAt: now,
       status: 'pending',
+      ...(baseline && Number.isFinite(baseline.capturedAt.getTime()) ? {
+        manualQueueBaselineCapturedAt: baseline.capturedAt,
+        manualQueueBaselineItemGuids: baseline.itemGuids,
+      } : {}),
       autoProcessAt: new Date(now.getTime() + AUTO_PROCESS_DELAY_MS)
     };
     this.requests.push(req);
@@ -143,6 +152,7 @@ export class Requests {
     if (!req) return false;
     req.status = 'processed';
     req.processedAt = new Date();
+    req.assignmentSource = 'auto-request-slot';
     if (assignment?.requestItemGuid) {
       req.assignedPlayoutItemGuid = assignment.requestItemGuid;
     }
@@ -176,6 +186,26 @@ export class Requests {
     req.holdExpiresAt = undefined;
     req.assignedPlayoutItemGuid = itemGuid;
     req.expectedPlayTime = expectedPlayTime;
+    req.assignmentSource = 'announcer-manual-linked';
+    req.autoProcessAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+    await this.save();
+    return true;
+  }
+
+  /** Atomic-in-memory status check, used after a fresh read-only PlayIt scan. */
+  async autoLinkManuallyQueuedRequest(id: string, itemGuid: string, when: Date): Promise<boolean> {
+    const req = this.requests.find(r => r.id === id);
+    if (!req || (req.status !== 'pending' && req.status !== 'held') ||
+        !Array.isArray(req.manualQueueBaselineItemGuids) ||
+        !itemGuid || !Number.isFinite(when.getTime())) return false;
+    if (this.requests.some(other => other.id !== id &&
+      other.status === 'processed' && other.assignedPlayoutItemGuid?.toLowerCase() === itemGuid.toLowerCase())) return false;
+    req.status = 'processed';
+    req.processedAt = new Date();
+    req.assignmentSource = 'announcer-manual-detected';
+    req.assignedPlayoutItemGuid = itemGuid;
+    req.expectedPlayTime = when;
+    req.holdExpiresAt = undefined;
     req.autoProcessAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
     await this.save();
     return true;
