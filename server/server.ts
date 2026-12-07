@@ -163,12 +163,13 @@ app.post('/api/requestTrack', async (req: Request, res: Response) => {
   // Snapshot the EXISTING queue before accepting the listener request.
   // If PlayIt is offline, the request still works normally but cannot be
   // automatically linked to a manually inserted song without staff review.
-  let manualBaseline: {capturedAt: Date; itemGuids: string[]} | undefined;
+  let manualBaseline: {capturedAt: Date; itemGuids: string[]; windowEnd: Date} | undefined;
   try {
-   const snapshot = await requestAgent.getLiveScheduleSnapshot(true);
+   const snapshot = await requestAgent.getManualScheduleSnapshot(true);
    manualBaseline = {
     capturedAt: new Date(),
-    itemGuids: captureManualQueueBaseline(snapshot, trackGuid),
+    windowEnd: snapshot.windowEnd,
+    itemGuids: captureManualQueueBaseline(snapshot.items, trackGuid),
    };
   } catch (error) {
    console.warn('Manual queue baseline unavailable for new request; normal request processing retained.');

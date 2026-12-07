@@ -9,7 +9,9 @@ const ago = (mins) => new Date(NOW - mins * 60_000);
 const recording='CALVIN-HARRIS-REAL-PLAYIT-GUID';
 const request = (patch = {}) => ({
  id:'listener-1',trackGuid:recording,status:'pending',requestedAt:ago(3),
- manualQueueBaselineCapturedAt:ago(3),manualQueueBaselineItemGuids:[],
+ manualQueueBaselineCapturedAt:ago(3),
+ manualQueueBaselineWindowEnd: new Date(NOW + 3 * 60 * 60_000 + 30 * 60_000),
+ manualQueueBaselineItemGuids:[],
  autoProcessAt:ago(-2), ...patch,
 });
 const item=(patch={})=>({
@@ -39,6 +41,26 @@ test('regular clock-generated rotation song is never claimed',()=>{
 test('unknown provenance of playout item fails closed',()=>{
  const i=item();delete i.sourceClockGuid;
  assert.equal(match(undefined,[i]).length,0);
+});
+test('missing coverage metadata from old two-hour deployment fails closed',()=>{
+ assert.equal(match([request({manualQueueBaselineWindowEnd:undefined})]).length,0);
+});
+test('song outside ORIGINAL baseline coverage is not claimed even if newly visible',()=>{
+ const r=request({manualQueueBaselineWindowEnd:new Date(NOW+10*60_000)});
+ assert.equal(match([r]).length,0);
+});
+test('pre-existing track two hours away is remembered by the widened baseline',()=>{
+ const before=[item({guid:'pre-existing-midnight',startTime:when(115)})];
+ const ids=captureManualQueueBaseline(before,recording);
+ assert.equal(match([request({manualQueueBaselineItemGuids:ids})], before).length,0);
+});
+test('manual item almost two hours ahead can be confidently linked',()=>{
+ assert.equal(match(undefined,[item({startTime:when(115)})]).length,1);
+});
+test('a track scheduled after three hours from submission is not auto-claimed',()=>{
+ const r=request({requestedAt:ago(179),manualQueueBaselineCapturedAt:ago(179),
+ manualQueueBaselineWindowEnd:new Date(NOW+3*60*60_000)});
+ assert.equal(match([r],[item({startTime:when(20)})]).length,0);
 });
 test('no baseline (pre-deployment or API unavailable) fails closed',()=>{
  assert.equal(match([request({manualQueueBaselineItemGuids:undefined})]).length,0);

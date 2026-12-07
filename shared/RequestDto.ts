@@ -27,6 +27,8 @@ export interface RequestDto {
   manualQueueBaselineItemGuids?: string[];
   /** Present only if the baseline was successfully captured from PlayIt. */
   manualQueueBaselineCapturedAt?: Date;
+  /** Exclusive end of fully captured PlayIt hours; mandatory for automatic manual matching. */
+  manualQueueBaselineWindowEnd?: Date;
   /** Staff-only diagnostic of how the request was associated with PlayIt. */
   assignmentSource?: 'auto-request-slot' | 'announcer-manual-detected' | 'announcer-manual-linked';
 }

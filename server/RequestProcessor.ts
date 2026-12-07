@@ -28,7 +28,7 @@ export class RequestProcessor {
         Array.isArray(r.manualQueueBaselineItemGuids))) return;
     let snapshot;
     try {
-      snapshot = await this.requestAgent.getLiveScheduleSnapshot(forceFresh);
+      snapshot = (await this.requestAgent.getManualScheduleSnapshot(forceFresh)).items;
     } catch (error) {
       console.warn('Manual queue check unavailable; no request automatically linked:', error);
       return;

@@ -58,12 +58,16 @@ export function findNewManualQueueMatches(
     // must NOT be auto-processed retroactively.
     if (!Array.isArray(req.manualQueueBaselineItemGuids) ||
         !(req.manualQueueBaselineCapturedAt instanceof Date) ||
-        !Number.isFinite(req.manualQueueBaselineCapturedAt.getTime())) continue;
+        !Number.isFinite(req.manualQueueBaselineCapturedAt.getTime()) ||
+        !(req.manualQueueBaselineWindowEnd instanceof Date) ||
+        !Number.isFinite(req.manualQueueBaselineWindowEnd.getTime())) continue;
     const requested = new Date(req.requestedAt).getTime();
     const captured = req.manualQueueBaselineCapturedAt.getTime();
+    const coveredThrough = req.manualQueueBaselineWindowEnd.getTime();
     if (!Number.isFinite(requested) || requested > nowMs ||
         requested < nowMs - MAX_REQUEST_AGE_MS ||
-        captured > nowMs || Math.abs(captured - requested) > 30_000) continue;
+        captured > nowMs || Math.abs(captured - requested) > 30_000 ||
+        coveredThrough < captured + 3 * 60 * 60 * 1000) continue;
 
     const before = new Set(req.manualQueueBaselineItemGuids.map(id));
     // Exclude ambiguity: if two valid future copies of this exact recording
@@ -72,7 +76,11 @@ export function findNewManualQueueMatches(
       if (!item || item.type !== 'track' || id(item.trackGuid) !== key || !id(item.guid) ||
           item.hasPlayed || item.isInPast || item.willSkip || item.isSoftDeleted || item.isInvalid) return false;
       const starts = time(item.startTime);
-      return Number.isFinite(starts) && starts > nowMs + 5_000 && starts < nowMs + MAX_UPCOMING_MS;
+      return Number.isFinite(starts) && starts > nowMs + 5_000 &&
+             starts < nowMs + MAX_UPCOMING_MS &&
+             starts < requested + MAX_UPCOMING_MS &&
+             // Never claim a track outside what was originally scanned.
+             starts < coveredThrough;
     });
     if (allUpcoming.length !== 1) continue;
     const item = allUpcoming[0];

@@ -30,6 +30,7 @@ export class Requests {
         holdExpiresAt: r.holdExpiresAt ? new Date(r.holdExpiresAt) : undefined,
         expectedPlayTime: r.expectedPlayTime ? new Date(r.expectedPlayTime) : undefined,
         manualQueueBaselineCapturedAt: r.manualQueueBaselineCapturedAt ? new Date(r.manualQueueBaselineCapturedAt) : undefined,
+        manualQueueBaselineWindowEnd: r.manualQueueBaselineWindowEnd ? new Date(r.manualQueueBaselineWindowEnd) : undefined,
       }));
       console.log(`Loaded ${this.requests.length} saved requests from ${this.filePath}`);
     } catch (err: any) {
@@ -53,6 +54,7 @@ export class Requests {
         holdExpiresAt: r.holdExpiresAt ? new Date(r.holdExpiresAt).toISOString() : undefined,
         expectedPlayTime: r.expectedPlayTime ? new Date(r.expectedPlayTime).toISOString() : undefined,
         manualQueueBaselineCapturedAt: r.manualQueueBaselineCapturedAt ? new Date(r.manualQueueBaselineCapturedAt).toISOString() : undefined,
+        manualQueueBaselineWindowEnd: r.manualQueueBaselineWindowEnd ? new Date(r.manualQueueBaselineWindowEnd).toISOString() : undefined,
       }));
       await fs.promises.writeFile(this.filePath, JSON.stringify(serialisable, null, 2), 'utf8');
     } catch (err) {
@@ -62,7 +64,7 @@ export class Requests {
 
   async addRequest(
     trackGuid: string, requestedBy: string, message?: string, ipAddress?: string,
-    trackArtistTitle?: string, baseline?: { capturedAt: Date; itemGuids: string[] }
+    trackArtistTitle?: string, baseline?: { capturedAt: Date; itemGuids: string[]; windowEnd: Date }
   ) {
     const now = new Date();
     const req: RequestDto = {
@@ -74,8 +76,11 @@ export class Requests {
       ipAddress,
       requestedAt: now,
       status: 'pending',
-      ...(baseline && Number.isFinite(baseline.capturedAt.getTime()) ? {
+      ...(baseline && Number.isFinite(baseline.capturedAt.getTime()) &&
+           baseline.windowEnd instanceof Date && Number.isFinite(baseline.windowEnd.getTime()) &&
+           baseline.windowEnd.getTime() > baseline.capturedAt.getTime() ? {
         manualQueueBaselineCapturedAt: baseline.capturedAt,
+        manualQueueBaselineWindowEnd: baseline.windowEnd,
         manualQueueBaselineItemGuids: baseline.itemGuids,
       } : {}),
       autoProcessAt: new Date(now.getTime() + AUTO_PROCESS_DELAY_MS)

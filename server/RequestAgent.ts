@@ -1,9 +1,10 @@
 import { PlayItLiveApiClient, PlayoutLogItem } from "./PlayItLiveApiClient";
 import { Tracks } from "./Tracks";
+import { makeConsecutivePlayoutHours } from "./PlayItHourWindow";
 
 export class RequestAgent {
     private lastSweeperTrackGuid?: string;
-    private liveSnapshot?: { fetchedAt: number; value: Promise<PlayoutLogItem[]> };
+    private manualSnapshot?: { fetchedAt: number; value: Promise<ManualScheduleSnapshot> };
     private readonly sweeperPlaceholderTrackName: string;
 
     constructor(
@@ -126,36 +127,54 @@ export class RequestAgent {
         return requestPairs;
     }
 
-    /**
-     * Read-only, shared, short-lived snapshot of current and next playout hours.
-     * Avoid a remote API round-trip for every listener refreshing the queue.
-     * Failed requests are never cached beyond the current attempt.
+    /** Public ETA uses the same four-hour read-only schedule as the manual
+     * detector. One shared cache avoids double-fetching PlayIt. The existing
+     * automatic REQUEST SLOT selection still scans only its original two hours.
      */
     async getLiveScheduleSnapshot(forceFresh = false): Promise<PlayoutLogItem[]> {
-        const cached = this.liveSnapshot;
+        return (await this.getManualScheduleSnapshot(forceFresh)).items;
+    }
+
+    /**
+     * Manual detection must read the SAME four-hour scope at initial request
+     * submission and on every subsequent scan. Otherwise a pre-existing song
+     * beyond the old two-hour window might be mistaken for a newly added one.
+     *
+     * Four PlayIt clock hours span the current partial hour plus three full
+     * hours, including local midnight. They are NOT UTC :00 hours; PlayIt's
+     * hourStartTime is authoritative (often xx:30 UTC in Adelaide summer).
+     */
+    async getManualScheduleSnapshot(forceFresh = false): Promise<ManualScheduleSnapshot> {
+        const cached = this.manualSnapshot;
         if (!forceFresh && cached && Date.now() - cached.fetchedAt < 20_000) return cached.value;
 
-        const run = (async (): Promise<PlayoutLogItem[]> => {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 6000);
-            try {
-            const current = await this.playItLiveApiClient.getCurrentPlayoutLogItem(controller.signal);
-            const start = new Date(current.hourStartTime);
-            if (Number.isNaN(start.getTime())) throw new Error('Invalid current PlayIt hour start');
-            const next = new Date(start.getTime() + 60 * 60 * 1000);
-            const [thisHour, nextHour] = await Promise.all([
-                this.playItLiveApiClient.getPlayoutLogItems(start, controller.signal),
-                this.playItLiveApiClient.getPlayoutLogItems(next, controller.signal),
-            ]);
-            return [...thisHour, ...nextHour];
-            } finally { clearTimeout(timeout); }
-        })();
-        this.liveSnapshot = { fetchedAt: Date.now(), value: run };
+        const run = this.readPlayoutWindow(4);
+        this.manualSnapshot = { fetchedAt: Date.now(), value: run };
         try { return await run; }
         catch (error) {
-            if (this.liveSnapshot?.value === run) this.liveSnapshot = undefined;
+            if (this.manualSnapshot?.value === run) this.manualSnapshot = undefined;
             throw error;
         }
+    }
+
+    private async readPlayoutWindow(count: number): Promise<ManualScheduleSnapshot> {
+        const controller = new AbortController();
+        // Shared read-only API; bounded across multiple hourly calls.
+        const timeout = setTimeout(() => controller.abort(), 8_000);
+        try {
+            const current = await this.playItLiveApiClient.getCurrentPlayoutLogItem(controller.signal);
+            const first = new Date(current.hourStartTime);
+            if (!Number.isFinite(first.getTime())) throw new Error('Invalid current PlayIt hour start');
+            const hours = makeConsecutivePlayoutHours(first, count);
+            const groups = await Promise.all(hours.map(hour =>
+                this.playItLiveApiClient.getPlayoutLogItems(hour, controller.signal)));
+            return {
+                items: groups.flat(),
+                // Exclusive boundary. Keep this with each request's baseline:
+                // detection may only claim items inside the original coverage.
+                windowEnd: new Date(first.getTime() + count * 60 * 60 * 1000),
+            };
+        } finally { clearTimeout(timeout); }
     }
 
     /** Resolve assigned PlayIt item GUIDs from the same live, read-only queue. */
@@ -337,4 +356,10 @@ export interface RequestScheduleItem {
     isInPast: boolean;
     willSkip: boolean;
     isSoftDeleted: boolean;
+}
+
+/** Internal read-only manual queue snapshot with provable hour coverage. */
+export interface ManualScheduleSnapshot {
+    items: PlayoutLogItem[];
+    windowEnd: Date;
 }
