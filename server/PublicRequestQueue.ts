@@ -23,7 +23,10 @@ interface Candidate {
 const MAX_UPCOMING_MS = 3 * 60 * 60 * 1000;
 const MAX_MANUAL_REQUEST_AGE_MS = 3 * 60 * 60 * 1000;
 const MIN_FUTURE_MS = -20 * 1000;
-const STORED_FALLBACK_MS = 60 * 1000;
+// Retain a processed request's last *confirmed placement* until its scheduled start,
+// even if PlayIt's limited current/next-hour read does not include that item.
+// Never turn an expired recorded time back into a future ETA.
+const MAX_STORED_PROCESSED_AGE_MS = 12 * 60 * 60 * 1000;
 
 function timeOf(value: unknown): number {
   const text = value instanceof Date
@@ -87,6 +90,10 @@ export function buildPublicRequestQueue(
   const countLimit = Number.isFinite(limit) ? Math.max(1, Math.min(30, Math.floor(limit))) : 12;
   const eligibleItems = liveSnapshot?.filter(item => upcoming(item, nowMs)) ?? [];
   const liveById = new Map(eligibleItems.map(item => [normalizedGuid(item.guid), item]));
+  // Include played, skipped, replaced and deleted items. If we actually see the
+  // assigned playout ID in a terminal/changed state, we must NOT resurrect it
+  // using an old estimated time merely because the eligible list excludes it.
+  const allLiveById = new Map((liveSnapshot ?? []).map(item => [normalizedGuid(item.guid), item]));
   const liveByTrack = new Map<string, PlayoutLogItem[]>();
   for (const item of eligibleItems) {
     const trackId = normalizedGuid(item.trackGuid);
@@ -156,8 +163,9 @@ export function buildPublicRequestQueue(
       continue;
     }
 
-    if (r.status === 'processed' && r.assignedPlayoutItemGuid) {
-      const matching = liveById.get(normalizedGuid(r.assignedPlayoutItemGuid));
+    if (r.status === 'processed') {
+      const assignedId = normalizedGuid(r.assignedPlayoutItemGuid);
+      const matching = assignedId ? liveById.get(assignedId) : undefined;
       if (matching && normalizedGuid(matching.trackGuid) === normalizedGuid(r.trackGuid)) {
         const when = timeOf(matching.startTime);
         visible.push({
@@ -167,19 +175,33 @@ export function buildPublicRequestQueue(
           },
           sortTime: when, scheduled: true,
         });
-      } else if (liveSnapshot === null && r.expectedPlayTime) {
-        // Only a short fallback during a PlayIt API outage. If the live feed is
-        // available and the item is gone, do NOT show a stale slot.
-        const stored = timeOf(r.expectedPlayTime);
-        if (Number.isFinite(stored) && stored > nowMs - STORED_FALLBACK_MS && stored <= nowMs + MAX_UPCOMING_MS) {
-          visible.push({
-            entry: {
-              ...base, status: 'scheduled', expectedPlayTime: new Date(stored).toISOString(),
-              timingSource: 'stored', timingNote: 'Last known estimate; live schedule temporarily unavailable',
-            },
-            sortTime: stored, scheduled: true,
-          });
-        }
+        continue;
+      }
+
+      // PlayIt has explicitly reported that exact playout item, but it is now
+      // played/past/skipped/deleted, has changed tracks or is otherwise not an
+      // eligible upcoming item. Do not display a stale saved schedule over it.
+      if (assignedId && allLiveById.has(assignedId)) continue;
+
+      // A successfully placed request may momentarily disappear from the live
+      // snapshot before playback: PlayIt exposes only a limited time window and
+      // item GUIDs sometimes aren't present in that read. The request database
+      // has an ETA captured when scheduling/auto-linking succeeded. Keep it on
+      // the listener's queue until that time, without touching request status.
+      const stored = timeOf(r.expectedPlayTime);
+      const processedAt = timeOf(r.processedAt);
+      const ageAnchor = Number.isFinite(processedAt) ? processedAt : requestedAt;
+      if (Number.isFinite(stored) && stored > nowMs &&
+          stored <= nowMs + MAX_UPCOMING_MS &&
+          ageAnchor <= nowMs && nowMs - ageAnchor < MAX_STORED_PROCESSED_AGE_MS) {
+        visible.push({
+          entry: {
+            ...base, status: 'scheduled', expectedPlayTime: new Date(stored).toISOString(),
+            timingSource: 'stored',
+            timingNote: 'Last recorded PlayIt scheduled time; live position not currently confirmed',
+          },
+          sortTime: stored, scheduled: true,
+        });
       }
       continue;
     }

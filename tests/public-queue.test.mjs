@@ -82,11 +82,48 @@ test('Pending and processing requests remain visible even when PlayIt API fails'
 test('No historical processed request is presented as upcoming',()=>{
   assert.equal(run([req('processed',{requestedAt:new Date(ago(1500)),processedAt:new Date(ago(1400))})],[item()]).total,0);
 });
-test('Short stored fallback is used only when live API is unavailable',()=>{
-  const r=req('processed',{assignedPlayoutItemGuid:'item-123',expectedPlayTime:new Date(future)});
-  assert.equal(run([r],null).items[0].timingSource,'stored');
+test('Processed request remains visible until its saved playback time when live snapshot lacks the item',()=>{
+  const r=req('processed',{assignedPlayoutItemGuid:'item-123',processedAt:new Date(ago(2)),expectedPlayTime:new Date(future)});
+  for (const snapshot of [null, [], [item({guid:'unrelated', trackGuid:'OTHER'})]]) {
+    const output=run([r],snapshot);
+    assert.equal(output.total,1);
+    assert.equal(output.items[0].status,'scheduled');
+    assert.equal(output.items[0].expectedPlayTime,future);
+    assert.equal(output.items[0].timingSource,'stored');
+  }
+});
+test('Processed request with stored ETA but no assigned GUID remains visible',()=>{
+  const r=req('processed',{processedAt:new Date(ago(2)),expectedPlayTime:new Date(future)});
+  assert.equal(run([r],[]).items[0].status,'scheduled');
+});
+test('Processed request disappears when stored scheduled time arrives',()=>{
+  const r=req('processed',{processedAt:new Date(ago(3)),expectedPlayTime:new Date(future)});
+  const at=buildPublicRequestQueue([r], [], ()=>undefined, 12,Date.parse(future));
+  assert.equal(at.total,0);
+});
+test('Played, skipped, soft-deleted, invalid, past and replaced assigned live items never show fallback ETA',()=>{
+  const r=req('processed',{assignedPlayoutItemGuid:'item-123',processedAt:new Date(ago(2)),expectedPlayTime:new Date(future)});
+  for(const value of [{hasPlayed:true},{isInPast:true},{willSkip:true},{isSoftDeleted:true},{isInvalid:true},{trackGuid:'REPLACED'}, {startTime:ago(4)}]) {
+    assert.equal(run([r],[item(value)]).total,0,JSON.stringify(value));
+  }
+});
+test('Live startTime overrides stored ETA when assigned item is visible',()=>{
+  const r=req('processed',{assignedPlayoutItemGuid:'item-123',expectedPlayTime:new Date(expected(5))});
+  const result=run([r],[item({startTime:expected(25)})]);
+  assert.equal(result.items[0].timingSource,'live-log');
+  assert.equal(result.items[0].expectedPlayTime,expected(25));
+});
+test('Expired, invalid and implausibly distant stored estimates are not exposed',()=>{
+  for (const candidate of [ago(1), 'invalid', expected(185)]) {
+    const r=req('processed',{processedAt:new Date(ago(2)),expectedPlayTime:candidate});
+    assert.equal(run([r],[]).total,0);
+  }
+});
+test('Very old processed request with new-looking stored ETA is not resurrected',()=>{
+  const r=req('processed',{requestedAt:new Date(ago(1600)),processedAt:new Date(ago(1000)),expectedPlayTime:new Date(future)});
   assert.equal(run([r],[]).total,0);
 });
+
 test('The API emits no listener names, IPs or private notes',()=>{
   const json=JSON.stringify(run([req()], [item()]));
   for (const secret of ['PRIVATE','HIDDEN','127.0.0.1','item-123','ULTRAVOX-GUID'])
@@ -159,4 +196,17 @@ test('Pending ETA must not attach to a song owned by another processed request',
   const pending=result.items.find(e=>e.id==='pending');
   assert.equal(pending.status,'pending');
   assert.equal(pending.expectedPlayTime,undefined);
+});
+
+test('Regression: Better of Alone stays on the public queue at 2:47 for its 2:54 Adelaide schedule',()=>{
+  const now = Date.parse('2026-12-07T16:17:00Z'); // Adelaide +10:30, 8 Dec 02:47
+  const eta = '2026-12-07T16:24:00.000Z'; // Adelaide 8 Dec 02:54
+  const r={...req('processed',{id:'alice',trackGuid:'ALICE',trackArtistTitle:'Alice Deejay - Better of Alone',
+    requestedAt:new Date('2026-12-07T16:12:00Z'),processedAt:new Date('2026-12-07T16:15:00Z'),
+    assignedPlayoutItemGuid:'item-alice',expectedPlayTime:new Date(eta)})};
+  const stillWaiting=buildPublicRequestQueue([r], [], ()=>undefined,12,now);
+  assert.equal(stillWaiting.items.length,1);
+  assert.equal(stillWaiting.items[0].status,'scheduled');
+  assert.equal(stillWaiting.items[0].expectedPlayTime,eta);
+  assert.equal(buildPublicRequestQueue([r],[],()=>undefined,12,Date.parse(eta)).total,0);
 });
