@@ -4,7 +4,8 @@ import {
   useRequestsQuery,
   useDeleteRequestMutation,
   useHoldRequestMutation,
-  useProcessRequestMutation
+  useProcessRequestMutation,
+  useLinkManualRequestMutation
 } from './queries/Requests';
 import { RequestDto } from '../../shared/RequestDto';
 import { useTracksQuery } from './queries/Tracks';
@@ -22,6 +23,7 @@ function SectionTable({
   onDelete,
   onHold,
   onProcess,
+  onLinkManual,
 }: {
   title: string;
   rows: RequestDto[];
@@ -30,6 +32,7 @@ function SectionTable({
   onDelete?: (id: string) => void;
   onHold?: (id: string) => void;
   onProcess?: (id: string) => void;
+  onLinkManual?: (id: string) => void;
 }) {
   const getTitle = (r: RequestDto) => r.trackArtistTitle || trackMap.get(r.trackGuid) || r.trackGuid;
 
@@ -78,6 +81,17 @@ function SectionTable({
                   >
                     Hold
                   </button>
+                  {r.status === 'held' && onLinkManual && (
+                    <button
+                      type="button"
+                      className="px-3 py-1.5 rounded-md text-white font-medium shadow"
+                      style={{ background: '#176B9C' }}
+                      title="Link the exact recording you have already put in PlayIt; does not insert or move a song"
+                      onClick={() => onLinkManual(r.id)}
+                    >
+                      Already queued in PlayIt
+                    </button>
+                  )}
                   <button
                     className="px-3 py-1.5 rounded-md text-white font-medium shadow"
                     style={{ background: '#09C816' }}
@@ -156,6 +170,13 @@ export function AdminRequestList({ token, onLogout }: AdminRequestListProps) {
   const deleteMutation = useDeleteRequestMutation(token, onLogout);
   const holdMutation = useHoldRequestMutation(token, onLogout);
   const processMutation = useProcessRequestMutation(token, onLogout);
+  const manualMutation = useLinkManualRequestMutation(token, onLogout);
+  const linkManual = (id: string) => {
+    if (!window.confirm('Have you already added this exact song to PlayIt Live? This links the held request to the queued track without adding it again.')) return;
+    manualMutation.mutate(id, {
+      onError: (error) => window.alert(error instanceof Error ? error.message : 'Unable to link the manually queued song.'),
+    });
+  };
 
   // Hide deleted; everything else shows.
   const all = (requests || []);
@@ -219,6 +240,7 @@ export function AdminRequestList({ token, onLogout }: AdminRequestListProps) {
         onDelete={(id) => deleteMutation.mutate(id)}
         onHold={(id) => holdMutation.mutate(id)}
         onProcess={(id) => processMutation.mutate(id)}
+        onLinkManual={linkManual}
       />
 
       {/* Processed (no actions) */}

@@ -1,0 +1,189 @@
+import type { RequestDto } from '../shared/RequestDto';
+import type { PlayoutLogItem } from './PlayItLiveApiClient';
+
+/** Only public, privacy-safe fields. Never return requesters, notes, IPs or item GUIDs. */
+export interface PublicQueueEntry {
+  id: string;
+  position: number;
+  trackArtistTitle: string;
+  status: 'pending' | 'processing' | 'scheduled';
+  requestedAt: string;
+  expectedPlayTime?: string;
+  timingSource?: 'live-log' | 'stored' | 'matching-track';
+  /** Matching a song isn't proof this particular request caused it to be queued. */
+  timingNote?: string;
+}
+
+interface Candidate {
+  entry: Omit<PublicQueueEntry, 'position'>;
+  sortTime: number;
+  scheduled: boolean;
+}
+
+const MAX_UPCOMING_MS = 3 * 60 * 60 * 1000;
+const MAX_MANUAL_REQUEST_AGE_MS = 3 * 60 * 60 * 1000;
+const MIN_FUTURE_MS = -20 * 1000;
+const STORED_FALLBACK_MS = 60 * 1000;
+
+function timeOf(value: unknown): number {
+  const text = value instanceof Date
+    ? (Number.isFinite(value.getTime()) ? value.toISOString() : '') : value;
+  if (typeof text !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i.test(text)) {
+    return NaN;
+  }
+  return Date.parse(text);
+}
+
+function normalizedGuid(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function upcoming(item: PlayoutLogItem, nowMs: number): boolean {
+  if (!item || item.type !== 'track' || item.hasPlayed || item.isInPast || item.willSkip || item.isSoftDeleted || item.isInvalid) {
+    return false;
+  }
+  const start = timeOf(item.startTime);
+  return Number.isFinite(start) && start >= nowMs + MIN_FUTURE_MS && start <= nowMs + MAX_UPCOMING_MS;
+}
+
+/** Pick a recording only when one exact, eligible PlayIt item is available. */
+export function findUniqueUpcomingRecording(
+  snapshot: PlayoutLogItem[],
+  trackGuid: string,
+  assignedPlayoutGuids: Iterable<string>,
+  nowMs: number = Date.now(),
+): PlayoutLogItem | null {
+  const wanted = normalizedGuid(trackGuid);
+  if (!wanted) return null;
+  const taken = new Set(Array.from(assignedPlayoutGuids, normalizedGuid));
+  const matches = snapshot.filter(item =>
+    upcoming(item, nowMs) &&
+    normalizedGuid(item.trackGuid) === wanted &&
+    !taken.has(normalizedGuid(item.guid))
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/**
+ * Compose the existing public queue from the *actual* PlayIt playout items.
+ *
+ * Assigned requests: resolve exact playout-item GUID AND the intended track GUID.
+ * Manually queued requests: only surface a recent Held request if precisely one
+ * unmatched item of that exact track GUID exists and there's only one eligible
+ * Held request for it. A title match alone is NEVER sufficient.
+ *
+ * Held requests remain HELD in storage. This function has no side effects and
+ * does not cause PlayIt to schedule or process anything.
+ */
+export function buildPublicRequestQueue(
+  all: RequestDto[],
+  liveSnapshot: PlayoutLogItem[] | null,
+  titleForTrack: (trackGuid: string) => string | undefined,
+  limit: number,
+  nowMs: number = Date.now(),
+): { success: true; total: number; items: PublicQueueEntry[]; serverNow: string; scheduleAvailable: boolean } {
+  const countLimit = Number.isFinite(limit) ? Math.max(1, Math.min(30, Math.floor(limit))) : 12;
+  const eligibleItems = liveSnapshot?.filter(item => upcoming(item, nowMs)) ?? [];
+  const liveById = new Map(eligibleItems.map(item => [normalizedGuid(item.guid), item]));
+  const liveByTrack = new Map<string, PlayoutLogItem[]>();
+  for (const item of eligibleItems) {
+    const trackId = normalizedGuid(item.trackGuid);
+    if (!trackId) continue;
+    const list = liveByTrack.get(trackId) ?? [];
+    list.push(item);
+    liveByTrack.set(trackId, list);
+  }
+
+  const title = (r: RequestDto) => r.trackArtistTitle || titleForTrack(r.trackGuid) || 'Requested song';
+  const validRequestTime = (r: RequestDto): number => timeOf(r.requestedAt);
+  const active = all.filter(r => r.status !== 'deleted');
+  const ownedItemGuids = new Set(active
+    .filter(r => r.status === 'processed' && r.assignedPlayoutItemGuid)
+    .map(r => normalizedGuid(r.assignedPlayoutItemGuid)));
+  const held = active.filter(r => r.status === 'held' &&
+    Number.isFinite(validRequestTime(r)) &&
+    nowMs - validRequestTime(r) >= 0 &&
+    nowMs - validRequestTime(r) < MAX_MANUAL_REQUEST_AGE_MS);
+  const heldCountByTrack = new Map<string, number>();
+  for (const r of held) {
+    const id = normalizedGuid(r.trackGuid);
+    if (!id) continue;
+    heldCountByTrack.set(id, (heldCountByTrack.get(id) ?? 0) + 1);
+  }
+
+  const visible: Candidate[] = [];
+  for (const r of active) {
+    const requestedAt = validRequestTime(r);
+    if (!Number.isFinite(requestedAt)) continue;
+    const base = {
+      id: r.id,
+      trackArtistTitle: title(r),
+      requestedAt: new Date(requestedAt).toISOString(),
+    };
+
+    if (r.status === 'pending' || r.status === 'processing') {
+      visible.push({
+        entry: { ...base, status: r.status }, sortTime: requestedAt, scheduled: false,
+      });
+      continue;
+    }
+
+    if (r.status === 'processed' && r.assignedPlayoutItemGuid) {
+      const matching = liveById.get(normalizedGuid(r.assignedPlayoutItemGuid));
+      if (matching && normalizedGuid(matching.trackGuid) === normalizedGuid(r.trackGuid)) {
+        const when = timeOf(matching.startTime);
+        visible.push({
+          entry: {
+            ...base, status: 'scheduled', expectedPlayTime: new Date(when).toISOString(),
+            timingSource: 'live-log',
+          },
+          sortTime: when, scheduled: true,
+        });
+      } else if (liveSnapshot === null && r.expectedPlayTime) {
+        // Only a short fallback during a PlayIt API outage. If the live feed is
+        // available and the item is gone, do NOT show a stale slot.
+        const stored = timeOf(r.expectedPlayTime);
+        if (Number.isFinite(stored) && stored > nowMs - STORED_FALLBACK_MS && stored <= nowMs + MAX_UPCOMING_MS) {
+          visible.push({
+            entry: {
+              ...base, status: 'scheduled', expectedPlayTime: new Date(stored).toISOString(),
+              timingSource: 'stored', timingNote: 'Last known estimate; live schedule temporarily unavailable',
+            },
+            sortTime: stored, scheduled: true,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (r.status === 'held' && liveSnapshot !== null && held.includes(r)) {
+      const trackId = normalizedGuid(r.trackGuid);
+      if (!trackId || heldCountByTrack.get(trackId) !== 1) continue;
+      // A manually inserted track is not assigned to the request, so accept
+      // only one UNASSIGNED occurrence of the exact library recording GUID.
+      const matches = (liveByTrack.get(trackId) ?? []).filter(item => !ownedItemGuids.has(normalizedGuid(item.guid)));
+      if (matches.length !== 1) continue;
+      const when = timeOf(matches[0].startTime);
+      visible.push({
+        entry: {
+          ...base, status: 'scheduled', expectedPlayTime: new Date(when).toISOString(),
+          timingSource: 'matching-track',
+          timingNote: 'Matching recording is queued in PlayIt; attribution to this request is not verified',
+        },
+        sortTime: when, scheduled: true,
+      });
+    }
+  }
+
+  // Scheduled songs first, in actual playing order. Pending queue follows.
+  visible.sort((a, b) => (a.scheduled === b.scheduled)
+    ? a.sortTime - b.sortTime
+    : a.scheduled ? -1 : 1);
+  return {
+    success: true,
+    total: visible.length,
+    items: visible.slice(0, countLimit).map((row, position) => ({ ...row.entry, position: position + 1 })),
+    serverNow: new Date(nowMs).toISOString(),
+    scheduleAvailable: liveSnapshot !== null,
+  };
+}

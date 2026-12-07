@@ -156,6 +156,31 @@ export class Requests {
     return true;
   }
 
+  /**
+   * Link a HELD request to an actual song the announcer has already put in
+   * PlayIt Live. This changes only our request record; it never schedules or
+   * edits a PlayIt item. The processed state also prevents hold expiry from
+   * inserting the song a second time.
+   */
+  async linkHeldRequestToExistingPlayoutItem(
+    id: string, itemGuid: string, expectedPlayTime: Date
+  ): Promise<boolean> {
+    const req = this.requests.find(r => r.id === id);
+    if (!req || req.status !== 'held' || !itemGuid ||
+        !Number.isFinite(expectedPlayTime.getTime())) return false;
+    if (this.requests.some(other => other.id !== id &&
+      other.status === 'processed' && other.assignedPlayoutItemGuid === itemGuid)) return false;
+
+    req.status = 'processed';
+    req.processedAt = new Date();
+    req.holdExpiresAt = undefined;
+    req.assignedPlayoutItemGuid = itemGuid;
+    req.expectedPlayTime = expectedPlayTime;
+    req.autoProcessAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+    await this.save();
+    return true;
+  }
+
   async getRequestsByStatus(status: RequestStatus): Promise<RequestDto[]> {
     return this.requests.filter(r => r.status === status);
   }

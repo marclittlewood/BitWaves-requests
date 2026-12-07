@@ -1,0 +1,579 @@
+--- a/server/RequestAgent.ts
++++ b/server/RequestAgent.ts
+@@ -1,8 +1,9 @@
+-import { PlayItLiveApiClient } from "./PlayItLiveApiClient";
++import { PlayItLiveApiClient, PlayoutLogItem } from "./PlayItLiveApiClient";
+ import { Tracks } from "./Tracks";
+ 
+ export class RequestAgent {
+     private lastSweeperTrackGuid?: string;
++    private liveSnapshot?: { fetchedAt: number; value: Promise<PlayoutLogItem[]> };
+     private readonly sweeperPlaceholderTrackName: string;
+ 
+     constructor(
+@@ -126,23 +127,40 @@
+     }
+ 
+     /**
+-     * Resolve assigned request item GUIDs against PlayIt's current and next
+-     * playout hours.  This is used by the public queue so an already-scheduled
+-     * request can keep following the live log as earlier items run long/short.
+-     * A single two-hour fetch services every request ID in the call.
++     * Read-only, shared, short-lived snapshot of current and next playout hours.
++     * Avoid a remote API round-trip for every listener refreshing the queue.
++     * Failed requests are never cached beyond the current attempt.
+      */
++    async getLiveScheduleSnapshot(): Promise<PlayoutLogItem[]> {
++        const cached = this.liveSnapshot;
++        if (cached && Date.now() - cached.fetchedAt < 20_000) return cached.value;
++
++        const run = (async (): Promise<PlayoutLogItem[]> => {
++            const current = await this.playItLiveApiClient.getCurrentPlayoutLogItem();
++            const start = new Date(current.hourStartTime);
++            if (Number.isNaN(start.getTime())) throw new Error('Invalid current PlayIt hour start');
++            const next = new Date(start.getTime() + 60 * 60 * 1000);
++            const [thisHour, nextHour] = await Promise.all([
++                this.playItLiveApiClient.getPlayoutLogItems(start),
++                this.playItLiveApiClient.getPlayoutLogItems(next),
++            ]);
++            return [...thisHour, ...nextHour];
++        })();
++        this.liveSnapshot = { fetchedAt: Date.now(), value: run };
++        try { return await run; }
++        catch (error) {
++            if (this.liveSnapshot?.value === run) this.liveSnapshot = undefined;
++            throw error;
++        }
++    }
++
++    /** Resolve assigned PlayIt item GUIDs from the same live, read-only queue. */
+     async getLiveScheduleForItems(itemGuids: string[]): Promise<Map<string, RequestScheduleItem>> {
+         const wanted = new Set(itemGuids.filter(Boolean));
+         const found = new Map<string, RequestScheduleItem>();
+         if (!wanted.size) return found;
+-
+-        const currentPlayoutLogItem = await this.playItLiveApiClient.getCurrentPlayoutLogItem();
+-        const currentHourStartTime = new Date(currentPlayoutLogItem.hourStartTime);
+-        const currentHourItems = await this.playItLiveApiClient.getPlayoutLogItems(currentHourStartTime);
+-        const nextHourStartTime = new Date(currentHourStartTime.getTime() + 60 * 60 * 1000);
+-        const nextHourItems = await this.playItLiveApiClient.getPlayoutLogItems(nextHourStartTime);
+-
+-        for (const item of [...currentHourItems, ...nextHourItems]) {
++        const items = await this.getLiveScheduleSnapshot();
++        for (const item of items) {
+             if (!item || !wanted.has(item.guid)) continue;
+             found.set(item.guid, {
+                 guid: item.guid,
+@@ -154,7 +172,6 @@
+                 isSoftDeleted: !!item.isSoftDeleted,
+             });
+         }
+-
+         return found;
+     }
+ 
+--- a/server/Requests.ts
++++ b/server/Requests.ts
+@@ -156,6 +156,31 @@
+     return true;
+   }
+ 
++  /**
++   * Link a HELD request to an actual song the announcer has already put in
++   * PlayIt Live. This changes only our request record; it never schedules or
++   * edits a PlayIt item. The processed state also prevents hold expiry from
++   * inserting the song a second time.
++   */
++  async linkHeldRequestToExistingPlayoutItem(
++    id: string, itemGuid: string, expectedPlayTime: Date
++  ): Promise<boolean> {
++    const req = this.requests.find(r => r.id === id);
++    if (!req || req.status !== 'held' || !itemGuid ||
++        !Number.isFinite(expectedPlayTime.getTime())) return false;
++    if (this.requests.some(other => other.id !== id &&
++      other.status === 'processed' && other.assignedPlayoutItemGuid === itemGuid)) return false;
++
++    req.status = 'processed';
++    req.processedAt = new Date();
++    req.holdExpiresAt = undefined;
++    req.assignedPlayoutItemGuid = itemGuid;
++    req.expectedPlayTime = expectedPlayTime;
++    req.autoProcessAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
++    await this.save();
++    return true;
++  }
++
+   async getRequestsByStatus(status: RequestStatus): Promise<RequestDto[]> {
+     return this.requests.filter(r => r.status === status);
+   }
+--- a/server/server.ts
++++ b/server/server.ts
+@@ -8,6 +8,7 @@
+ import { RequestAgent } from './RequestAgent';
+ import { authenticateJWT, login } from './auth';
+ import { SettingsDto } from '../shared/SettingsDto';
++import { buildPublicRequestQueue, findUniqueUpcomingRecording } from './PublicRequestQueue';
+ 
+ if (process.env.NODE_ENV !== 'production') {
+  dotenv.config();
+@@ -77,116 +78,29 @@
+ });
+ 
+ // Public, privacy-safe request feed for the BitWaves website.
+-// Pending requests are shown in queue order. Once a request is assigned to a
+-// PlayIt playout item it remains visible as "scheduled" and, where possible,
+-// its expected start time is refreshed from PlayIt's live playout log.
+-// Listener names, messages, IP addresses and PlayIt item GUIDs are never exposed.
++// Matches auto-assigned PlayIt items by exact playout-item GUID. For a manually
++// queued HELD request, show an ETA only when a unique upcoming recording GUID
++// matches. No listener names, messages, IPs or PlayIt item IDs leave this API.
+ app.get('/api/public/queue', async (req: Request, res: Response) => {
+  try {
+   const requestedLimit = Number(req.query.limit || 12);
+   const limit = Number.isFinite(requestedLimit)
+    ? Math.max(1, Math.min(30, Math.floor(requestedLimit)))
+    : 12;
+-
+   const all = await requests.getRequests('all', 500);
+-  const waiting = all
+-   .filter(r => r.status === 'pending' || r.status === 'processing')
+-   .sort((a, b) => +new Date(a.requestedAt) - +new Date(b.requestedAt));
+-
+-  const assigned = all.filter(r => r.status === 'processed' && !!r.assignedPlayoutItemGuid);
+-  let liveSchedule = new Map<string, {
+-   guid: string;
+-   startTime?: string;
+-   displayStartTime?: string;
+-   hasPlayed: boolean;
+-   isInPast: boolean;
+-   willSkip: boolean;
+-   isSoftDeleted: boolean;
+-  }>();
+-
+-  if (assigned.length) {
+-   try {
+-    liveSchedule = await requestAgent.getLiveScheduleForItems(
+-     assigned.map(r => r.assignedPlayoutItemGuid!).filter(Boolean)
+-    );
+-   } catch (error) {
+-    // The stored assignment time is intentionally retained as a fallback so a
+-    // brief PlayIt API outage does not make scheduled requests disappear.
+-    console.warn('Unable to refresh public request times from PlayIt:', error);
+-   }
+-  }
+-
+-  const now = Date.now();
+-  const storedTimeGraceMs = 15 * 60 * 1000;
+-  const scheduled = assigned.flatMap(r => {
+-   const itemGuid = r.assignedPlayoutItemGuid!;
+-   const live = liveSchedule.get(itemGuid);
+-
+-   if (live && (live.hasPlayed || live.willSkip || live.isSoftDeleted)) {
+-    return [];
+-   }
+-
+-   const candidate = live?.startTime || (r.expectedPlayTime ? new Date(r.expectedPlayTime).toISOString() : '');
+-   const parsed = candidate ? new Date(candidate) : null;
+-   const expectedPlayTime = parsed && !Number.isNaN(parsed.getTime()) ? parsed : null;
+-
+-   // If PlayIt cannot currently resolve the item, keep a recently scheduled
+-   // request visible around its last known time, but expire old stale entries.
+-   if (!live && (!expectedPlayTime || expectedPlayTime.getTime() < now - storedTimeGraceMs)) {
+-    return [];
+-   }
+-
+-   return [{
+-    request: r,
+-    expectedPlayTime,
+-    timingSource: (live ? 'live-log' : 'stored') as 'live-log' | 'stored',
+-   }];
+-  }).sort((a, b) => {
+-   const at = a.expectedPlayTime?.getTime() ?? Number.MAX_SAFE_INTEGER;
+-   const bt = b.expectedPlayTime?.getTime() ?? Number.MAX_SAFE_INTEGER;
+-   if (at !== bt) return at - bt;
+-   return +new Date(a.request.requestedAt) - +new Date(b.request.requestedAt);
+-  });
+-
+-  const publicItems: Array<{
+-   id: string;
+-   trackArtistTitle: string;
+-   status: 'pending' | 'processing' | 'scheduled';
+-   requestedAt: string;
+-   expectedPlayTime?: string;
+-   timingSource?: 'live-log' | 'stored';
+-  }> = [];
+-
+-  for (const row of scheduled) {
+-   const track = tracks.getTrackByGuid(row.request.trackGuid);
+-   publicItems.push({
+-    id: row.request.id,
+-    trackArtistTitle: row.request.trackArtistTitle || track?.artistTitle || 'Requested song',
+-    status: 'scheduled',
+-    requestedAt: new Date(row.request.requestedAt).toISOString(),
+-    expectedPlayTime: row.expectedPlayTime?.toISOString(),
+-    timingSource: row.timingSource,
+-   });
+-  }
+-
+-  for (const r of waiting) {
+-   const track = tracks.getTrackByGuid(r.trackGuid);
+-   publicItems.push({
+-    id: r.id,
+-    trackArtistTitle: r.trackArtistTitle || track?.artistTitle || 'Requested song',
+-    status: r.status === 'processing' ? 'processing' : 'pending',
+-    requestedAt: new Date(r.requestedAt).toISOString(),
+-   });
+-  }
+-
+-  const total = publicItems.length;
+-  const items = publicItems.slice(0, limit).map((item, index) => ({
+-   ...item,
+-   position: index + 1,
+-  }));
+-
++  let liveSnapshot = null;
++  try {
++   liveSnapshot = await requestAgent.getLiveScheduleSnapshot();
++  } catch (error) {
++   // Do not fail the public request page if PlayIt's remote server is offline.
++   // Pending requests remain visible; no new ETA is invented.
++   console.warn('Unable to refresh public request times from PlayIt:', error);
++  }
++  const queue = buildPublicRequestQueue(
++   all, liveSnapshot, guid => tracks.getTrackByGuid(guid)?.artistTitle, limit
++  );
+   res.setHeader('Cache-Control', 'no-store, max-age=0');
+-  res.json({ success: true, total, items, serverNow: new Date().toISOString() });
++  res.json(queue);
+  } catch (error) {
+   console.error('Error fetching public request queue:', error);
+   res.status(500).json({ success: false, message: 'Request queue unavailable' });
+@@ -297,6 +211,41 @@
+   res.json({ success: true });
+  } else {
+   res.status(404).json({ success: false, message: 'Request not found' });
++ }
++});
++
++// Link a manually queued song to a held request WITHOUT editing PlayIt.
++// Requires a deliberate admin action to avoid attributing an ordinary
++// rotation play to a listener request by coincidence.
++app.post('/api/requests/:id/link-manual', authenticateJWT, async (req: Request, res: Response) => {
++ try {
++  const all = await requests.getRequests('all', 500);
++  const selected = all.find(r => r.id === req.params.id);
++  if (!selected) {
++   res.status(404).json({ success: false, message: 'Request not found.' }); return;
++  }
++  if (selected.status !== 'held') {
++   res.status(409).json({ success: false, message: 'Place the request on Hold before linking a song manually.' }); return;
++  }
++  const snapshot = await requestAgent.getLiveScheduleSnapshot();
++  const ownedItems = all.filter(r => r.status === 'processed' && !!r.assignedPlayoutItemGuid)
++   .map(r => r.assignedPlayoutItemGuid!);
++  const matched = findUniqueUpcomingRecording(snapshot, selected.trackGuid, ownedItems);
++  if (!matched) {
++   res.status(409).json({
++    success: false,
++    message: 'No unique upcoming copy of this exact recording was found in PlayIt. Check the track and queue, then retry.',
++   }); return;
++  }
++  const start = new Date(matched.startTime);
++  const linked = await requests.linkHeldRequestToExistingPlayoutItem(selected.id, matched.guid, start);
++  if (!linked) {
++   res.status(409).json({ success: false, message: 'Request changed or song slot is already linked. Refresh and retry.' }); return;
++  }
++  res.json({ success: true, status: 'processed', expectedPlayTime: start.toISOString() });
++ } catch (error) {
++  console.error('Manual PlayIt link failed:', error);
++  res.status(503).json({ success: false, message: 'Unable to check PlayIt right now. The request remains on Hold.' });
+  }
+ });
+ 
+--- a/client/src/AdminRequestList.tsx
++++ b/client/src/AdminRequestList.tsx
+@@ -4,7 +4,8 @@
+   useRequestsQuery,
+   useDeleteRequestMutation,
+   useHoldRequestMutation,
+-  useProcessRequestMutation
++  useProcessRequestMutation,
++  useLinkManualRequestMutation
+ } from './queries/Requests';
+ import { RequestDto } from '../../shared/RequestDto';
+ import { useTracksQuery } from './queries/Tracks';
+@@ -22,6 +23,7 @@
+   onDelete,
+   onHold,
+   onProcess,
++  onLinkManual,
+ }: {
+   title: string;
+   rows: RequestDto[];
+@@ -30,6 +32,7 @@
+   onDelete?: (id: string) => void;
+   onHold?: (id: string) => void;
+   onProcess?: (id: string) => void;
++  onLinkManual?: (id: string) => void;
+ }) {
+   const getTitle = (r: RequestDto) => r.trackArtistTitle || trackMap.get(r.trackGuid) || r.trackGuid;
+ 
+@@ -78,6 +81,17 @@
+                   >
+                     Hold
+                   </button>
++                  {r.status === 'held' && onLinkManual && (
++                    <button
++                      type="button"
++                      className="px-3 py-1.5 rounded-md text-white font-medium shadow"
++                      style={{ background: '#176B9C' }}
++                      title="Link the exact recording you have already put in PlayIt; does not insert or move a song"
++                      onClick={() => onLinkManual(r.id)}
++                    >
++                      Already queued in PlayIt
++                    </button>
++                  )}
+                   <button
+                     className="px-3 py-1.5 rounded-md text-white font-medium shadow"
+                     style={{ background: '#09C816' }}
+@@ -156,6 +170,13 @@
+   const deleteMutation = useDeleteRequestMutation(token, onLogout);
+   const holdMutation = useHoldRequestMutation(token, onLogout);
+   const processMutation = useProcessRequestMutation(token, onLogout);
++  const manualMutation = useLinkManualRequestMutation(token, onLogout);
++  const linkManual = (id: string) => {
++    if (!window.confirm('Have you already added this exact song to PlayIt Live? This links the held request to the queued track without adding it again.')) return;
++    manualMutation.mutate(id, {
++      onError: (error) => window.alert(error instanceof Error ? error.message : 'Unable to link the manually queued song.'),
++    });
++  };
+ 
+   // Hide deleted; everything else shows.
+   const all = (requests || []);
+@@ -219,6 +240,7 @@
+         onDelete={(id) => deleteMutation.mutate(id)}
+         onHold={(id) => holdMutation.mutate(id)}
+         onProcess={(id) => processMutation.mutate(id)}
++        onLinkManual={linkManual}
+       />
+ 
+       {/* Processed (no actions) */}
+--- a/client/src/queries/Requests.tsx
++++ b/client/src/queries/Requests.tsx
+@@ -89,3 +89,24 @@
+     }
+   });
+ }
++
++/** Connect a held request to a manually queued PlayIt song, without inserting anything into PlayIt. */
++export function useLinkManualRequestMutation(token?: string | null, onAuthError?: () => void) {
++  const queryClient = useQueryClient();
++  return useMutation({
++    mutationFn: async (requestId: string) => {
++      const headers: HeadersInit = { 'Content-Type': 'application/json' };
++      if (token) headers.Authorization = `Bearer ${token}`;
++      const response = await fetch(`/api/requests/${encodeURIComponent(requestId)}/link-manual`, {
++        method: 'POST', headers
++      });
++      const payload = await response.json();
++      if (!response.ok) {
++        if (response.status === 401 && onAuthError) onAuthError();
++        throw new Error(payload?.message || 'Unable to link the song in PlayIt Live.');
++      }
++      return payload;
++    },
++    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['requests', token] }),
++  });
++}
+--- /dev/null
++++ b/server/PublicRequestQueue.ts
+@@ -0,0 +1,189 @@
++import type { RequestDto } from '../shared/RequestDto';
++import type { PlayoutLogItem } from './PlayItLiveApiClient';
++
++/** Only public, privacy-safe fields. Never return requesters, notes, IPs or item GUIDs. */
++export interface PublicQueueEntry {
++  id: string;
++  position: number;
++  trackArtistTitle: string;
++  status: 'pending' | 'processing' | 'scheduled';
++  requestedAt: string;
++  expectedPlayTime?: string;
++  timingSource?: 'live-log' | 'stored' | 'matching-track';
++  /** Matching a song isn't proof this particular request caused it to be queued. */
++  timingNote?: string;
++}
++
++interface Candidate {
++  entry: Omit<PublicQueueEntry, 'position'>;
++  sortTime: number;
++  scheduled: boolean;
++}
++
++const MAX_UPCOMING_MS = 3 * 60 * 60 * 1000;
++const MAX_MANUAL_REQUEST_AGE_MS = 3 * 60 * 60 * 1000;
++const MIN_FUTURE_MS = -20 * 1000;
++const STORED_FALLBACK_MS = 60 * 1000;
++
++function timeOf(value: unknown): number {
++  const text = value instanceof Date
++    ? (Number.isFinite(value.getTime()) ? value.toISOString() : '') : value;
++  if (typeof text !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i.test(text)) {
++    return NaN;
++  }
++  return Date.parse(text);
++}
++
++function normalizedGuid(value: unknown): string {
++  return typeof value === 'string' ? value.trim().toLowerCase() : '';
++}
++
++function upcoming(item: PlayoutLogItem, nowMs: number): boolean {
++  if (!item || item.type !== 'track' || item.hasPlayed || item.isInPast || item.willSkip || item.isSoftDeleted || item.isInvalid) {
++    return false;
++  }
++  const start = timeOf(item.startTime);
++  return Number.isFinite(start) && start >= nowMs + MIN_FUTURE_MS && start <= nowMs + MAX_UPCOMING_MS;
++}
++
++/** Pick a recording only when one exact, eligible PlayIt item is available. */
++export function findUniqueUpcomingRecording(
++  snapshot: PlayoutLogItem[],
++  trackGuid: string,
++  assignedPlayoutGuids: Iterable<string>,
++  nowMs: number = Date.now(),
++): PlayoutLogItem | null {
++  const wanted = normalizedGuid(trackGuid);
++  if (!wanted) return null;
++  const taken = new Set(Array.from(assignedPlayoutGuids, normalizedGuid));
++  const matches = snapshot.filter(item =>
++    upcoming(item, nowMs) &&
++    normalizedGuid(item.trackGuid) === wanted &&
++    !taken.has(normalizedGuid(item.guid))
++  );
++  return matches.length === 1 ? matches[0] : null;
++}
++
++/**
++ * Compose the existing public queue from the *actual* PlayIt playout items.
++ *
++ * Assigned requests: resolve exact playout-item GUID AND the intended track GUID.
++ * Manually queued requests: only surface a recent Held request if precisely one
++ * unmatched item of that exact track GUID exists and there's only one eligible
++ * Held request for it. A title match alone is NEVER sufficient.
++ *
++ * Held requests remain HELD in storage. This function has no side effects and
++ * does not cause PlayIt to schedule or process anything.
++ */
++export function buildPublicRequestQueue(
++  all: RequestDto[],
++  liveSnapshot: PlayoutLogItem[] | null,
++  titleForTrack: (trackGuid: string) => string | undefined,
++  limit: number,
++  nowMs: number = Date.now(),
++): { success: true; total: number; items: PublicQueueEntry[]; serverNow: string; scheduleAvailable: boolean } {
++  const countLimit = Number.isFinite(limit) ? Math.max(1, Math.min(30, Math.floor(limit))) : 12;
++  const eligibleItems = liveSnapshot?.filter(item => upcoming(item, nowMs)) ?? [];
++  const liveById = new Map(eligibleItems.map(item => [normalizedGuid(item.guid), item]));
++  const liveByTrack = new Map<string, PlayoutLogItem[]>();
++  for (const item of eligibleItems) {
++    const trackId = normalizedGuid(item.trackGuid);
++    if (!trackId) continue;
++    const list = liveByTrack.get(trackId) ?? [];
++    list.push(item);
++    liveByTrack.set(trackId, list);
++  }
++
++  const title = (r: RequestDto) => r.trackArtistTitle || titleForTrack(r.trackGuid) || 'Requested song';
++  const validRequestTime = (r: RequestDto): number => timeOf(r.requestedAt);
++  const active = all.filter(r => r.status !== 'deleted');
++  const ownedItemGuids = new Set(active
++    .filter(r => r.status === 'processed' && r.assignedPlayoutItemGuid)
++    .map(r => normalizedGuid(r.assignedPlayoutItemGuid)));
++  const held = active.filter(r => r.status === 'held' &&
++    Number.isFinite(validRequestTime(r)) &&
++    nowMs - validRequestTime(r) >= 0 &&
++    nowMs - validRequestTime(r) < MAX_MANUAL_REQUEST_AGE_MS);
++  const heldCountByTrack = new Map<string, number>();
++  for (const r of held) {
++    const id = normalizedGuid(r.trackGuid);
++    if (!id) continue;
++    heldCountByTrack.set(id, (heldCountByTrack.get(id) ?? 0) + 1);
++  }
++
++  const visible: Candidate[] = [];
++  for (const r of active) {
++    const requestedAt = validRequestTime(r);
++    if (!Number.isFinite(requestedAt)) continue;
++    const base = {
++      id: r.id,
++      trackArtistTitle: title(r),
++      requestedAt: new Date(requestedAt).toISOString(),
++    };
++
++    if (r.status === 'pending' || r.status === 'processing') {
++      visible.push({
++        entry: { ...base, status: r.status }, sortTime: requestedAt, scheduled: false,
++      });
++      continue;
++    }
++
++    if (r.status === 'processed' && r.assignedPlayoutItemGuid) {
++      const matching = liveById.get(normalizedGuid(r.assignedPlayoutItemGuid));
++      if (matching && normalizedGuid(matching.trackGuid) === normalizedGuid(r.trackGuid)) {
++        const when = timeOf(matching.startTime);
++        visible.push({
++          entry: {
++            ...base, status: 'scheduled', expectedPlayTime: new Date(when).toISOString(),
++            timingSource: 'live-log',
++          },
++          sortTime: when, scheduled: true,
++        });
++      } else if (liveSnapshot === null && r.expectedPlayTime) {
++        // Only a short fallback during a PlayIt API outage. If the live feed is
++        // available and the item is gone, do NOT show a stale slot.
++        const stored = timeOf(r.expectedPlayTime);
++        if (Number.isFinite(stored) && stored > nowMs - STORED_FALLBACK_MS && stored <= nowMs + MAX_UPCOMING_MS) {
++          visible.push({
++            entry: {
++              ...base, status: 'scheduled', expectedPlayTime: new Date(stored).toISOString(),
++              timingSource: 'stored', timingNote: 'Last known estimate; live schedule temporarily unavailable',
++            },
++            sortTime: stored, scheduled: true,
++          });
++        }
++      }
++      continue;
++    }
++
++    if (r.status === 'held' && liveSnapshot !== null && held.includes(r)) {
++      const trackId = normalizedGuid(r.trackGuid);
++      if (!trackId || heldCountByTrack.get(trackId) !== 1) continue;
++      // A manually inserted track is not assigned to the request, so accept
++      // only one UNASSIGNED occurrence of the exact library recording GUID.
++      const matches = (liveByTrack.get(trackId) ?? []).filter(item => !ownedItemGuids.has(normalizedGuid(item.guid)));
++      if (matches.length !== 1) continue;
++      const when = timeOf(matches[0].startTime);
++      visible.push({
++        entry: {
++          ...base, status: 'scheduled', expectedPlayTime: new Date(when).toISOString(),
++          timingSource: 'matching-track',
++          timingNote: 'Matching recording is queued in PlayIt; attribution to this request is not verified',
++        },
++        sortTime: when, scheduled: true,
++      });
++    }
++  }
++
++  // Scheduled songs first, in actual playing order. Pending queue follows.
++  visible.sort((a, b) => (a.scheduled === b.scheduled)
++    ? a.sortTime - b.sortTime
++    : a.scheduled ? -1 : 1);
++  return {
++    success: true,
++    total: visible.length,
++    items: visible.slice(0, countLimit).map((row, position) => ({ ...row.entry, position: position + 1 })),
++    serverNow: new Date(nowMs).toISOString(),
++    scheduleAvailable: liveSnapshot !== null,
++  };
++}

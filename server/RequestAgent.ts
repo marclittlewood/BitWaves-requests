@@ -1,8 +1,9 @@
-import { PlayItLiveApiClient } from "./PlayItLiveApiClient";
+import { PlayItLiveApiClient, PlayoutLogItem } from "./PlayItLiveApiClient";
 import { Tracks } from "./Tracks";
 
 export class RequestAgent {
     private lastSweeperTrackGuid?: string;
+    private liveSnapshot?: { fetchedAt: number; value: Promise<PlayoutLogItem[]> };
     private readonly sweeperPlaceholderTrackName: string;
 
     constructor(
@@ -126,23 +127,40 @@ export class RequestAgent {
     }
 
     /**
-     * Resolve assigned request item GUIDs against PlayIt's current and next
-     * playout hours.  This is used by the public queue so an already-scheduled
-     * request can keep following the live log as earlier items run long/short.
-     * A single two-hour fetch services every request ID in the call.
+     * Read-only, shared, short-lived snapshot of current and next playout hours.
+     * Avoid a remote API round-trip for every listener refreshing the queue.
+     * Failed requests are never cached beyond the current attempt.
      */
+    async getLiveScheduleSnapshot(): Promise<PlayoutLogItem[]> {
+        const cached = this.liveSnapshot;
+        if (cached && Date.now() - cached.fetchedAt < 20_000) return cached.value;
+
+        const run = (async (): Promise<PlayoutLogItem[]> => {
+            const current = await this.playItLiveApiClient.getCurrentPlayoutLogItem();
+            const start = new Date(current.hourStartTime);
+            if (Number.isNaN(start.getTime())) throw new Error('Invalid current PlayIt hour start');
+            const next = new Date(start.getTime() + 60 * 60 * 1000);
+            const [thisHour, nextHour] = await Promise.all([
+                this.playItLiveApiClient.getPlayoutLogItems(start),
+                this.playItLiveApiClient.getPlayoutLogItems(next),
+            ]);
+            return [...thisHour, ...nextHour];
+        })();
+        this.liveSnapshot = { fetchedAt: Date.now(), value: run };
+        try { return await run; }
+        catch (error) {
+            if (this.liveSnapshot?.value === run) this.liveSnapshot = undefined;
+            throw error;
+        }
+    }
+
+    /** Resolve assigned PlayIt item GUIDs from the same live, read-only queue. */
     async getLiveScheduleForItems(itemGuids: string[]): Promise<Map<string, RequestScheduleItem>> {
         const wanted = new Set(itemGuids.filter(Boolean));
         const found = new Map<string, RequestScheduleItem>();
         if (!wanted.size) return found;
-
-        const currentPlayoutLogItem = await this.playItLiveApiClient.getCurrentPlayoutLogItem();
-        const currentHourStartTime = new Date(currentPlayoutLogItem.hourStartTime);
-        const currentHourItems = await this.playItLiveApiClient.getPlayoutLogItems(currentHourStartTime);
-        const nextHourStartTime = new Date(currentHourStartTime.getTime() + 60 * 60 * 1000);
-        const nextHourItems = await this.playItLiveApiClient.getPlayoutLogItems(nextHourStartTime);
-
-        for (const item of [...currentHourItems, ...nextHourItems]) {
+        const items = await this.getLiveScheduleSnapshot();
+        for (const item of items) {
             if (!item || !wanted.has(item.guid)) continue;
             found.set(item.guid, {
                 guid: item.guid,
@@ -154,7 +172,6 @@ export class RequestAgent {
                 isSoftDeleted: !!item.isSoftDeleted,
             });
         }
-
         return found;
     }
 

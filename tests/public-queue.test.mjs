@@ -1,0 +1,113 @@
+/** Run: node --experimental-strip-types --test tests/public-queue.test.mjs (Node 22+) */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildPublicRequestQueue } from '../server/PublicRequestQueue.ts';
+
+const NOW = Date.parse('2026-12-07T10:00:00Z');
+const future = new Date(NOW + 18 * 60_000).toISOString();
+const ago = (minutes) => new Date(NOW - minutes * 60_000).toISOString();
+const expected = (minutes) => new Date(NOW + minutes * 60_000).toISOString();
+const req = (status='held', overrides={}) => ({
+  id: 'req-1', trackGuid: 'ULTRAVOX-GUID', trackArtistTitle: 'Ultravox – Vienna',
+  requestedBy: 'PRIVATE', message: 'HIDDEN', ipAddress: '127.0.0.1',
+  status, requestedAt: new Date(ago(12)), autoProcessAt: new Date(ago(7)), ...overrides,
+});
+const item = (overrides={}) => ({
+  guid: 'item-123', trackGuid: 'ULTRAVOX-GUID', title: 'Ultravox - Vienna', type: 'track',
+  startTime: future, hasPlayed:false, isInPast:false, willSkip:false,
+  isSoftDeleted:false, isInvalid:false, ...overrides,
+});
+const run = (requests, entries) => buildPublicRequestQueue(requests, entries,()=>undefined,12,NOW);
+
+test('Held request with one exact upcoming recording becomes visible and has an ETA',()=>{
+  const result = run([req()], [item()]);
+  assert.equal(result.total,1);
+  assert.equal(result.items[0].status,'scheduled');
+  assert.equal(result.items[0].expectedPlayTime,future);
+  assert.equal(result.items[0].timingSource,'matching-track');
+  assert.match(result.items[0].timingNote,/not verified/);
+});
+test('Hold status and expiry are never mutated',()=>{
+  const source=req('held',{holdExpiresAt:new Date(expected(80))});
+  const before=JSON.stringify(source);
+  run([source],[item()]);
+  assert.equal(JSON.stringify(source),before);
+});
+test('No match means Held request stays out of public queue',()=>{
+  assert.equal(run([req()],[item({trackGuid:'OTHER-GUID'})]).total,0);
+});
+test('Matching title but different track GUID is not sufficient',()=>{
+  assert.equal(run([req()],[item({trackGuid:'OTHER-GUID',title:'Ultravox – Vienna'})]).total,0);
+});
+test('Two identical upcoming copies are ambiguous, no ETA shown',()=>{
+  assert.equal(run([req()],[item(),item({guid:'item-789'})]).total,0);
+});
+test('Two Held requests for same track are ambiguous',()=>{
+  assert.equal(run([req(),req('held',{id:'req-2'})],[item()]).total,0);
+});
+test('Processed request with assigned item GUID and matching track displays direct ETA',()=>{
+  const r=req('processed',{assignedPlayoutItemGuid:'item-123',processedAt:new Date(ago(2))});
+  const result=run([r],[item()]);
+  assert.equal(result.items[0].timingSource,'live-log');
+});
+test('Assigned playout GUID with replaced song does not claim original request is scheduled',()=>{
+  const r=req('processed',{assignedPlayoutItemGuid:'item-123',processedAt:new Date(ago(2))});
+  assert.equal(run([r],[item({trackGuid:'DIFFERENT'})]).total,0);
+});
+test('Manual Held request cannot borrow an item owned by an auto-assigned request',()=>{
+  const automated=req('processed',{id:'auto',assignedPlayoutItemGuid:'item-123',processedAt:new Date(ago(2))});
+  assert.equal(run([automated,req('held',{id:'manual'})],[item()]).total,1);
+});
+test('Already played, past, skipped, soft-deleted and invalid tracks are excluded',()=>{
+  for (const bad of [{hasPlayed:true},{isInPast:true},{willSkip:true},{isSoftDeleted:true},{isInvalid:true}]) {
+    assert.equal(run([req()],[item(bad)]).total,0);
+  }
+});
+test('Past start time does not create a false future ETA',()=>{
+  assert.equal(run([req()],[item({startTime:ago(5)})]).total,0);
+});
+test('Missing timezone or malformed time does not create an ETA',()=>{
+  assert.equal(run([req()],[item({startTime:'2026-12-07T10:18:00'})]).total,0);
+});
+test('Old held request does not reappear after several hours',()=>{
+  assert.equal(run([req('held',{requestedAt:new Date(ago(360))})],[item()]).total,0);
+});
+test('Pending and processing requests remain visible even when PlayIt API fails',()=>{
+  const result=run([req('pending'),req('processing',{id:'two'})],null);
+  assert.equal(result.total,2);
+  assert.equal(result.scheduleAvailable,false);
+  assert.equal(result.items[0].status,'pending');
+  assert.equal(result.items[1].status,'processing');
+});
+test('No historical processed request is presented as upcoming',()=>{
+  assert.equal(run([req('processed',{requestedAt:new Date(ago(1500)),processedAt:new Date(ago(1400))})],[item()]).total,0);
+});
+test('Short stored fallback is used only when live API is unavailable',()=>{
+  const r=req('processed',{assignedPlayoutItemGuid:'item-123',expectedPlayTime:new Date(future)});
+  assert.equal(run([r],null).items[0].timingSource,'stored');
+  assert.equal(run([r],[]).total,0);
+});
+test('The API emits no listener names, IPs or private notes',()=>{
+  const json=JSON.stringify(run([req()], [item()]));
+  for (const secret of ['PRIVATE','HIDDEN','127.0.0.1','item-123','ULTRAVOX-GUID'])
+    assert.equal(json.includes(secret),false, `Leaked ${secret}`);
+});
+test('Scheduled requests are ordered by actual playout time before pending requests',()=>{
+  const source=[req('pending',{id:'pending'}),req('held',{id:'held',trackGuid:'B'}),req('held',{id:'early',trackGuid:'C'})];
+  const playout=[item({guid:'2',trackGuid:'B',startTime:expected(25)}),item({guid:'3',trackGuid:'C',startTime:expected(10)})];
+  const ids=run(source,playout).items.map(x=>x.id);
+  assert.deepEqual(ids,['early','held','pending']);
+});
+
+// Manual-link candidate selection uses the SAME exact-GUID rules as the public feed.
+const { findUniqueUpcomingRecording } = await import('../server/PublicRequestQueue.ts');
+test('Admin manual-link candidate is exact and unique',()=>{
+  assert.equal(findUniqueUpcomingRecording([item()], 'ultravox-guid',[],NOW)?.guid,'item-123');
+  assert.equal(findUniqueUpcomingRecording([item({trackGuid:'OTHER'})], 'ultravox-guid',[],NOW),null);
+  assert.equal(findUniqueUpcomingRecording([item(),item({guid:'item2'})],'ultravox-guid',[],NOW),null);
+  assert.equal(findUniqueUpcomingRecording([item()], 'ultravox-guid',['item-123'],NOW),null);
+});
+test('Admin cannot select a played, skipped or elapsed item',()=>{
+  for (const variant of [{hasPlayed:true},{isInPast:true},{willSkip:true},{startTime:ago(10)}])
+    assert.equal(findUniqueUpcomingRecording([item(variant)],'ultravox-guid',[],NOW),null);
+});

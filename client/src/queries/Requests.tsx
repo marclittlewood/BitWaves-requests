@@ -89,3 +89,24 @@ export function useProcessRequestMutation(token?: string | null, onAuthError?: (
     }
   });
 }
+
+/** Connect a held request to a manually queued PlayIt song, without inserting anything into PlayIt. */
+export function useLinkManualRequestMutation(token?: string | null, onAuthError?: () => void) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (requestId: string) => {
+      const headers: HeadersInit = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const response = await fetch(`/api/requests/${encodeURIComponent(requestId)}/link-manual`, {
+        method: 'POST', headers
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        if (response.status === 401 && onAuthError) onAuthError();
+        throw new Error(payload?.message || 'Unable to link the song in PlayIt Live.');
+      }
+      return payload;
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['requests', token] }),
+  });
+}
